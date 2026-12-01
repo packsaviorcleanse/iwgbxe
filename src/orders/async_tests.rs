@@ -1,0 +1,2359 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+use super::*;
+use crate::builder::ValidationError;
+use crate::client::ids::{OrderId, RequestId, REQUEST_ID_FLOOR};
+use crate::common::test_utils::helpers::{
+    assert_request, assert_tws_error_message, create_test_client, create_test_client_with_ordered_proto_responses, decode_request_proto,
+    order_status_response, proto_error_response, proto_response, request_message_count, TEST_REQ_ID_FIRST,
+};
+use crate::contracts::{Contract, SecurityIdType, SecurityType};
+use crate::contracts::{Currency, Exchange, OptionRight, Symbol};
+use crate::messages::IncomingMessages;
+use crate::orders::builder::{BracketPrices, TrailBy};
+use crate::orders::common::test_tables::{as_batch, assert_batch_requests, linked_orders, LINKED_ORDER_IDS};
+use crate::orders::{OcaType, OrderStatusKind, OrderType, TimeInForce};
+use crate::proto;
+use crate::stubs::MessageBusStub;
+use crate::subscriptions::{Drained, SubscriptionItem};
+use crate::testdata::builders::orders::{
+    auto_open_orders_request, cancel_order_request, commission_and_fees_report, completed_order, completed_orders_end, completed_orders_request,
+    execution_data, execution_data_end, executions_request, global_cancel_request, next_valid_id, next_valid_order_id_request, open_order,
+    open_order_end, open_orders_request, order_bound, order_status, place_order_request,
+};
+use crate::testdata::builders::ResponseProtoEncoder;
+use crate::{server_versions, Client};
+use futures::StreamExt;
+use std::sync::Arc;
+use tokio::time::Duration;
+
+#[tokio::test]
+async fn place_order() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(1)
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .last_trade_date_or_contract_month("20250919")
+                .multiplier(Some(50.0))
+                .exchange("CME")
+                .local_symbol("ESU5")
+                .trading_class("ES")
+                .total_quantity(1.0)
+                .order_type("LMT")
+                .limit_price(Some(5800.0))
+                .perm_id(2126726143)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status()
+                .order_id(1)
+                .status(OrderStatusKind::Submitted)
+                .filled(0.0)
+                .remaining(1.0)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::ExecutionData,
+            execution_data()
+                .request_id(1)
+                .order_id(1)
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .exchange("CME")
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .shares(1.0)
+                .price(5800.0)
+                .perm_id(2126726143)
+                .last_liquidity(1)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::CommissionsAndFeesReport,
+            commission_and_fees_report()
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .commission_and_fees(2.25)
+                .encode_proto(),
+        ),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let contract = Contract {
+        symbol: Symbol::from("ES"),
+        security_type: Some(SecurityType::Future),
+        exchange: Exchange::from("CME"),
+        currency: Currency::from("USD"),
+        local_symbol: "ESU5".to_string(),
+        ..Default::default()
+    };
+    let mut order = order_builder::limit_order(Action::Buy, 1.0, 5800.0);
+    order.order_id = 1;
+
+    let mut subscription = client.place_order(1, &contract, &order).await.expect("failed to place order");
+
+    let open_order = subscription.next().await;
+    assert!(
+        matches!(open_order, Some(Ok(SubscriptionItem::Data(PlaceOrder::OpenOrder(_))))),
+        "Expected PlaceOrder::OpenOrder, got {:?}",
+        open_order
+    );
+
+    let order_status = subscription.next().await;
+    assert!(
+        matches!(order_status, Some(Ok(SubscriptionItem::Data(PlaceOrder::OrderStatus(_))))),
+        "Expected PlaceOrder::OrderStatus, got {:?}",
+        order_status
+    );
+
+    let execution_data = subscription.next().await;
+    assert!(
+        matches!(execution_data, Some(Ok(SubscriptionItem::Data(PlaceOrder::ExecutionData(_))))),
+        "Expected PlaceOrder::ExecutionData, got {:?}",
+        execution_data
+    );
+
+    let commission_and_fees_report = subscription.next().await;
+    assert!(
+        matches!(
+            commission_and_fees_report,
+            Some(Ok(SubscriptionItem::Data(PlaceOrder::CommissionAndFeesReport(_))))
+        ),
+        "Expected PlaceOrder::CommissionAndFeesReport, got {:?}",
+        commission_and_fees_report
+    );
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &place_order_request().order_id(1).contract(&contract).order(&order));
+}
+
+// Drives the real async place_order path and decodes the captured wire bytes to confirm
+// hedge_max_size rides the outbound PlaceOrderRequest proto (docs/rules/testing/exercise-production-code.md).
+#[tokio::test]
+async fn place_order_encodes_hedge_max_size() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::HEDGE_MAX_SIZE);
+
+    let contract = Contract::stock("TSLA").build();
+    let mut order = order_builder::market_order(Action::Buy, 100.0);
+    order.hedge_max_size = Some(500);
+
+    let _subscription = client.place_order(20, &contract, &order).await.expect("place_order should succeed");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    let request: crate::proto::PlaceOrderRequest = decode_request_proto(&message_bus, 0);
+    let proto_order = request.order.expect("request carries an order");
+    assert_eq!(proto_order.hedge_max_size, Some(500));
+}
+
+// Each flag is rejected below its gate before anything is sent, and sent at it.
+#[tokio::test]
+async fn place_order_gates_order_params() {
+    use crate::orders::common::test_tables::ORDER_PARAM_GATES;
+
+    for gate in ORDER_PARAM_GATES {
+        let name = gate.name;
+        let contract = Contract::stock("TSLA").build();
+        let mut order = order_builder::market_order(Action::Buy, 100.0);
+        (gate.set)(&mut order);
+
+        let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![]));
+        let client = Client::stubbed(message_bus.clone(), gate.version - 1);
+        match client.place_order(20, &contract, &order).await {
+            Err(crate::Error::ServerVersion { required, .. }) => assert_eq!(required, gate.version, "{name}"),
+            Err(other) => panic!("{name}: expected ServerVersion error, got {other:?}"),
+            Ok(_) => panic!("{name}: expected place_order to be rejected below the gate"),
+        }
+        assert_eq!(request_message_count(&message_bus), 0, "{name}: sent below the gate");
+
+        let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![]));
+        let client = Client::stubbed(message_bus.clone(), gate.version);
+        let _subscription = client
+            .place_order(20, &contract, &order)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: rejected at the gate: {e:?}"));
+        assert_eq!(request_message_count(&message_bus), 1, "{name}: not sent at the gate");
+    }
+}
+
+#[tokio::test]
+async fn cancel_order() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::OrderStatus,
+        order_status()
+            .order_id(1)
+            .status(OrderStatusKind::Cancelled)
+            .filled(0.0)
+            .remaining(1.0)
+            .perm_id(2126726143)
+            .encode_proto(),
+    )]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let mut subscription = client.cancel_order(1).await.expect("failed to cancel order");
+
+    let cancel_response = subscription.next().await;
+    assert!(
+        matches!(cancel_response, Some(Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(_))))),
+        "Expected CancelOrder::OrderStatus, got {:?}",
+        cancel_response
+    );
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &cancel_order_request().order_id(1));
+}
+
+#[tokio::test]
+async fn cancel_order_ends_on_the_202_after_cancelled() {
+    // TWS sends Cancelled, then the 202 (live: 2026-11-30). The 202 arrives as
+    // a Notice, so its reason reaches the caller.
+    let order_id = 1;
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status().order_id(order_id).status(OrderStatusKind::Cancelled).encode_proto(),
+        ),
+        proto_error_response(order_id, crate::messages::ORDER_CANCELLED_CODE, "Order Canceled - reason:"),
+    ]));
+
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut subscription = client.cancel_order(order_id).await.expect("cancel_order failed");
+
+    match subscription.next().await {
+        Some(Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(status)))) => assert_eq!(status.status, OrderStatusKind::Cancelled),
+        other => panic!("expected the Cancelled status, got {other:?}"),
+    }
+    match subscription.next().await {
+        Some(Ok(SubscriptionItem::Notice(notice))) => assert!(notice.is_cancellation(), "expected the 202, got {notice:?}"),
+        other => panic!("expected the 202 notice, got {other:?}"),
+    }
+    // That the stream then ends is asserted through the dispatcher in
+    // `transport::*::tests::cancel_order_subscription_ends_at_the_outcome`:
+    // this stub ends once its responses run out, whatever the rule.
+}
+
+#[tokio::test]
+async fn open_orders() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(1)
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .last_trade_date_or_contract_month("20250919")
+                .multiplier(Some(50.0))
+                .exchange("CME")
+                .local_symbol("ESU5")
+                .trading_class("ES")
+                .total_quantity(1.0)
+                .order_type("LMT")
+                .limit_price(Some(5800.0))
+                .perm_id(2126726143)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status()
+                .order_id(1)
+                .status(OrderStatusKind::Submitted)
+                .filled(0.0)
+                .remaining(1.0)
+                .perm_id(2126726143)
+                .encode_proto(),
+        ),
+        proto_response(IncomingMessages::OpenOrderEnd, open_order_end().encode_proto()),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let mut subscription = client.open_orders().await.expect("failed to get open orders");
+
+    let order_data = subscription.next().await;
+    assert!(
+        matches!(order_data, Some(Ok(SubscriptionItem::Data(Orders::OpenOrder(_))))),
+        "Expected Orders::OpenOrder, got {:?}",
+        order_data
+    );
+
+    let order_status = subscription.next().await;
+    assert!(
+        matches!(order_status, Some(Ok(SubscriptionItem::Data(Orders::OrderStatus(_))))),
+        "Expected Orders::OrderStatus, got {:?}",
+        order_status
+    );
+
+    let end_response = subscription.next().await;
+    assert!(end_response.is_none(), "Expected None (end of stream), got {:?}", end_response);
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &open_orders_request());
+}
+
+#[tokio::test]
+async fn auto_open_orders() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::OpenOrder,
+        open_order().order_id(7).encode_proto(),
+    )]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let mut subscription = client.auto_open_orders(AutoBind::Yes).await.expect("auto_open_orders");
+
+    assert_request(&message_bus, 0, &auto_open_orders_request().auto_bind(true));
+    match subscription.next().await {
+        Some(Ok(SubscriptionItem::Data(Orders::OpenOrder(order)))) => assert_eq!(order.order.order_id, 7),
+        other => panic!("expected the bound order, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn completed_orders() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::CompletedOrder,
+            completed_order()
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .last_trade_date_or_contract_month("20250919")
+                .multiplier(Some(50.0))
+                .exchange("CME")
+                .local_symbol("ESU5")
+                .trading_class("ES")
+                .total_quantity(1.0)
+                .order_type("LMT")
+                .limit_price(Some(5800.0))
+                .perm_id(2126726143)
+                .status(OrderStatusKind::Cancelled)
+                .completed_time("20250708 02:34:46 America/New_York")
+                .completed_status("Cancelled by Trader")
+                .encode_proto(),
+        ),
+        proto_response(IncomingMessages::CompletedOrdersEnd, completed_orders_end().encode_proto()),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::COMPLETED_ORDERS);
+
+    let mut subscription = client.completed_orders(ApiOnly::Yes).await.expect("failed to get completed orders");
+
+    let next = subscription.next().await;
+    assert!(
+        matches!(next, Some(Ok(SubscriptionItem::Data(_)))),
+        "Expected a completed order, got {:?}",
+        next
+    );
+
+    let end_response = subscription.next().await;
+    assert!(end_response.is_none(), "Expected None (end of stream), got {:?}", end_response);
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &completed_orders_request().api_only(true));
+}
+
+#[tokio::test]
+async fn executions() {
+    // All three responses are emitted only in response to RequestExecutions (gate 201)
+    // or PlaceOrder (gate 203) — both ≤ floor 203, so the server always emits them as
+    // proto and the text branch in the decoders is gone.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::ExecutionData,
+            execution_data()
+                .request_id(TEST_REQ_ID_FIRST)
+                .order_id(1)
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .exchange("CME")
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .shares(1.0)
+                .price(5800.0)
+                .perm_id(2126726143)
+                .last_liquidity(1)
+                .option_exercise_type(100)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::CommissionsAndFeesReport,
+            commission_and_fees_report()
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .commission_and_fees(2.25)
+                .encode_proto(),
+        ),
+        proto_response(IncomingMessages::ExecutionDataEnd, execution_data_end().encode_proto()),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let filter = ExecutionFilter::default();
+    let mut subscription = client.executions(filter).await.expect("failed to get executions");
+    assert_eq!(
+        *message_bus.executions_requests.read().unwrap(),
+        vec![RequestId::nth(0)],
+        "executions opens an order-class channel"
+    );
+    assert_eq!(subscription.request_id(), Some(TEST_REQ_ID_FIRST), "subscription reports its request id");
+
+    let exec_data = subscription.next().await;
+    match exec_data {
+        Some(Ok(SubscriptionItem::Data(Executions::ExecutionData(data)))) => {
+            assert_eq!(data.execution.option_exercise_type, crate::orders::OptionExerciseType::Assigned);
+        }
+        other => panic!("Expected Executions::ExecutionData, got {other:?}"),
+    }
+
+    let commission = subscription.next().await;
+    assert!(
+        matches!(commission, Some(Ok(SubscriptionItem::Data(Executions::CommissionAndFeesReport(_))))),
+        "Expected Executions::CommissionAndFeesReport, got {:?}",
+        commission
+    );
+
+    let end_response = subscription.next().await;
+    assert!(end_response.is_none(), "Expected None (end of stream), got {:?}", end_response);
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(
+        &message_bus,
+        0,
+        &executions_request().request_id(TEST_REQ_ID_FIRST).filter(ExecutionFilter::default()),
+    );
+}
+
+#[tokio::test]
+async fn executions_cancel_and_drain_confirms_outcome() {
+    // reqExecutions has no cancel message: the drain writes nothing and reads
+    // on to TWS's answer, which only a request-id subscription can confirm.
+    let execution = || {
+        proto_response(
+            IncomingMessages::ExecutionData,
+            execution_data()
+                .request_id(TEST_REQ_ID_FIRST)
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .encode_proto(),
+        )
+    };
+    let cases = [
+        (
+            "end marker",
+            vec![
+                execution(),
+                proto_response(IncomingMessages::ExecutionDataEnd, execution_data_end().encode_proto()),
+            ],
+            None,
+        ),
+        (
+            "TWS error",
+            vec![proto_error_response(TEST_REQ_ID_FIRST, 321, "Error validating request")],
+            Some(321),
+        ),
+    ];
+
+    // `None`: `Drained::Ended`; `Some(code)`: `Drained::Rejected` with that code.
+    for (name, responses, rejection_code) in cases {
+        let message_bus = Arc::new(MessageBusStub::with_ordered_responses(responses));
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+        let subscription = client.executions(ExecutionFilter::default()).await.expect("failed to get executions");
+
+        let drained = subscription.cancel_and_drain(Duration::from_secs(2)).await.expect("drain");
+        let matched = match rejection_code {
+            None => drained == Drained::Ended,
+            Some(code) => matches!(&drained, Drained::Rejected(notice) if notice.code == code),
+        };
+        assert!(matched, "{name}: {drained:?}");
+        assert_eq!(request_message_count(&message_bus), 1, "{name}: no cancel written");
+    }
+}
+
+#[tokio::test]
+async fn submit_order() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let contract = Contract {
+        symbol: Symbol::from("ES"),
+        security_type: Some(SecurityType::Future),
+        exchange: Exchange::from("CME"),
+        currency: Currency::from("USD"),
+        local_symbol: "ESU5".to_string(),
+        ..Default::default()
+    };
+    let mut order = order_builder::limit_order(Action::Buy, 1.0, 5800.0);
+    order.order_id = 2;
+
+    client.submit_order(2, &contract, &order).await.expect("failed to submit order");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &place_order_request().order_id(2).contract(&contract).order(&order));
+}
+
+#[tokio::test]
+async fn exercise_options() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::OpenOrder,
+        open_order()
+            .symbol("ES")
+            .security_type("FOP")
+            .last_trade_date_or_contract_month("20250919")
+            .strike(Some(5800.0))
+            .right("C")
+            .multiplier(Some(50.0))
+            .exchange("CME")
+            .local_symbol("ESU5C5800")
+            .trading_class("ES")
+            .total_quantity(1.0)
+            .encode_proto(),
+    )]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let contract = Contract {
+        symbol: Symbol::from("ES"),
+        security_type: Some(SecurityType::FuturesOption),
+        exchange: Exchange::from("CME"),
+        currency: Currency::from("USD"),
+        last_trade_date_or_contract_month: Some("20250919".parse().unwrap()),
+        strike: Some(5800.0),
+        right: Some(OptionRight::Call),
+        ..Default::default()
+    };
+
+    let mut subscription = client
+        .exercise_options(&contract)
+        .exercise(1)
+        .place()
+        .await
+        .expect("failed to exercise options");
+
+    let exercise_response = subscription.next().await;
+    assert!(
+        matches!(exercise_response, Some(Ok(SubscriptionItem::Data(PlaceOrder::OpenOrder(_))))),
+        "Expected PlaceOrder::OpenOrder, got {:?}",
+        exercise_response
+    );
+
+    assert_eq!(request_message_count(&message_bus), 1);
+}
+
+// Replays one live exercise (paper TWS, server 223): 10349 must not end the stream, and every
+// open order, status and execution after it arrives.
+#[tokio::test]
+async fn exercise_options_reads_past_preset_tif_warning_to_executions() {
+    use crate::orders::common::test_tables::{assert_exercise_live_items, exercise_live_frames};
+
+    let order_id = 16;
+    let frames = exercise_live_frames(order_id);
+    let frame_count = frames.len();
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(frames));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let contract = Contract::option(
+        "SPY",
+        crate::contracts::ExpirationDate::new(2026, 11, 20).unwrap(),
+        755.0,
+        OptionRight::Call,
+    );
+
+    let mut subscription = client
+        .exercise_options(&contract)
+        .exercise(1)
+        .place()
+        .await
+        .expect("exercise_options failed");
+
+    let mut items = Vec::new();
+    for _ in 0..frame_count {
+        items.push(subscription.next().await.expect("stream ended early").expect("exercise item failed"));
+    }
+    assert_exercise_live_items(&items, &contract);
+}
+
+#[tokio::test]
+async fn next_valid_order_id() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::NextValidId,
+        next_valid_id().order_id(9123).encode_proto(),
+    )]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let initial_order_id = client.next_order_id();
+
+    let order_id = client.next_valid_order_id().await.expect("failed to get next valid order id");
+
+    assert_eq!(order_id, 9123, "Expected order ID 9123");
+    assert_eq!(client.next_order_id(), 9124, "the returned id is reserved");
+    assert_ne!(client.next_order_id(), initial_order_id, "Client's order ID should have changed");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &next_valid_order_id_request());
+}
+
+// The server only knows about IDs it has seen: an ID allocated locally but not
+// yet transmitted is invisible to it, so its answer can sit at or below the
+// local counter. That answer must not rewind the generator.
+#[tokio::test]
+async fn next_valid_order_id_below_allocated_mark_does_not_rewind() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
+        IncomingMessages::NextValidId,
+        next_valid_id().order_id(5).encode_proto(),
+    )]);
+
+    let allocated = client.next_order_id();
+    let server_value = client.next_valid_order_id().await.expect("next_valid_order_id");
+
+    assert_eq!(server_value, 5, "the server's value is still returned verbatim");
+    assert_eq!(client.next_order_id(), allocated + 1, "generator must not rewind below an allocated ID");
+}
+
+#[tokio::test]
+async fn order_update_stream() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status()
+                .order_id(100)
+                .status(OrderStatusKind::Submitted)
+                .filled(0.0)
+                .remaining(1.0)
+                .perm_id(2126726143)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::ExecutionData,
+            execution_data()
+                .request_id(1)
+                .order_id(1)
+                .contract_id(637533641)
+                .symbol("ES")
+                .security_type("FUT")
+                .exchange("CME")
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .shares(1.0)
+                .price(5800.0)
+                .perm_id(2126726143)
+                .last_liquidity(1)
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::CommissionsAndFeesReport,
+            commission_and_fees_report()
+                .execution_id("0001f4e5.58bbad52.01.01")
+                .commission_and_fees(2.25)
+                .encode_proto(),
+        ),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    let Some(Ok(SubscriptionItem::Data(update))) = stream.next().await else {
+        panic!("expected Data");
+    };
+    assert!(matches!(update, OrderUpdate::OrderStatus(_)));
+
+    let Some(Ok(SubscriptionItem::Data(update))) = stream.next().await else {
+        panic!("expected Data");
+    };
+    assert!(matches!(update, OrderUpdate::ExecutionData(_)));
+
+    let Some(Ok(SubscriptionItem::Data(update))) = stream.next().await else {
+        panic!("expected Data");
+    };
+    assert!(matches!(update, OrderUpdate::CommissionAndFeesReport(_)));
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_status() {
+    // Regression test for #774: a status string this crate does not model
+    // must arrive as OrderStatusKind::Unknown, not terminate the stream —
+    // the frame queued behind it still arrives.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status()
+                .order_id(1)
+                .status(OrderStatusKind::Unknown("PendingReplace".into()))
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::OrderStatus,
+            order_status().order_id(1).status(OrderStatusKind::Filled).encode_proto(),
+        ),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(s)))) => {
+            assert_eq!(s.status, OrderStatusKind::Unknown("PendingReplace".into()));
+        }
+        other => panic!("expected OrderStatus with Unknown status, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(s)))) => {
+            assert_eq!(s.status, OrderStatusKind::Filled);
+        }
+        other => panic!("stream did not survive the unknown status, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_condition() {
+    // #827: an OpenOrder carrying a condition type this crate does not model
+    // arrives as OrderCondition::Unknown and the frame queued behind it still arrives.
+    let unknown = proto::OrderCondition {
+        r#type: Some(2),
+        is_conjunction_connection: Some(true),
+        ..Default::default()
+    };
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order().order_id(1).conditions(vec![unknown]).encode_proto(),
+        ),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(2).encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => match &o.order.conditions[..] {
+            [OrderCondition::Unknown(c)] => assert_eq!(c.condition_type, 2),
+            other => panic!("expected one Unknown condition, got {other:?}"),
+        },
+        other => panic!("expected OpenOrder, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => assert_eq!(o.order.order_id, 2),
+        other => panic!("stream did not survive the unknown condition, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_sec_type() {
+    // SecurityType is open: an OpenOrder frame whose contract carries a
+    // sec_type this crate does not model arrives as SecurityType::Unknown and
+    // the frame queued behind it still arrives.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order().order_id(1).security_type("NOTASECTYPE").encode_proto(),
+        ),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).security_type("STK").encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.contract.security_type, Some(SecurityType::Unknown("NOTASECTYPE".into())));
+        }
+        other => panic!("expected OpenOrder with Unknown sec_type, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.contract.security_type, Some(SecurityType::Stock));
+        }
+        other => panic!("stream did not survive the unknown sec_type, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_tif() {
+    // TimeInForce is open: an OpenOrder frame carrying a tif this crate
+    // does not model arrives as TimeInForce::Unknown and the frame queued
+    // behind it still arrives.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).tif("NOTATIF").encode_proto()),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).tif("GTC").encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.order.tif, TimeInForce::Unknown("NOTATIF".into()));
+        }
+        other => panic!("expected OpenOrder with Unknown tif, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.order.tif, TimeInForce::GoodTillCanceled);
+        }
+        other => panic!("stream did not survive the unknown tif, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_order_type() {
+    // OrderType is open: an OpenOrder frame carrying an order type this crate
+    // does not list arrives as OrderType::Unknown and the frame queued behind
+    // it still arrives.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order().order_id(1).order_type("SNAP MID").encode_proto(),
+        ),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).order_type("LMT").encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.order.order_type, Some(OrderType::Unknown("SNAP MID".into())));
+        }
+        other => panic!("expected OpenOrder with Unknown order type, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.order.order_type, Some(OrderType::Limit));
+        }
+        other => panic!("stream did not survive the unknown order type, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_survives_unknown_security_id_type() {
+    // SecurityIdType is open: a contract carrying an identifier scheme this
+    // crate does not model arrives as SecurityIdType::Unknown and the frame
+    // queued behind it still arrives (#840).
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order().order_id(1).security_id_type("WKN").encode_proto(),
+        ),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(2).encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => {
+            assert_eq!(o.contract.security_id_type, Some(SecurityIdType::Unknown("WKN".into())));
+        }
+        other => panic!("expected OpenOrder with Unknown security_id_type, got {other:?}"),
+    }
+    match stream.next().await {
+        Some(Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(o)))) => assert_eq!(o.order.order_id, 2),
+        other => panic!("stream did not survive the unknown security_id_type, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn order_update_stream_ends_on_empty_action() {
+    // action is required: an OpenOrder frame with an empty action fails
+    // decode with Error::Parse, which terminates the subscription — the
+    // frame queued behind it is never delivered. The survives_unknown_tif
+    // test above uses the same two-frame stub and does receive its second
+    // frame, so the None here comes from termination, not an empty stub.
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).action("").encode_proto()),
+        proto_response(IncomingMessages::OpenOrder, open_order().order_id(1).action("SELL").encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+    let mut stream = client.order_update_stream().await.unwrap();
+
+    match stream.next().await {
+        Some(Err(Error::Parse { field, .. })) => assert_eq!(field, Some("action"), "expected the field name in the error"),
+        other => panic!("expected Error::Parse for the empty action, got {other:?}"),
+    }
+    assert!(stream.next().await.is_none(), "stream should end after a decode error");
+}
+
+#[tokio::test]
+async fn order_update_stream_already_subscribed() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+
+    let stream1 = client.order_update_stream().await;
+    assert!(stream1.is_ok(), "failed to create first order update stream");
+
+    let stream2 = client.order_update_stream().await;
+    assert!(stream2.is_err(), "second order update stream should fail with AlreadySubscribed");
+    assert!(
+        matches!(stream2.err().unwrap(), Error::AlreadySubscribed),
+        "expected AlreadySubscribed error"
+    );
+}
+
+#[tokio::test]
+async fn order_update_stream_drop_releases_subscription() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+
+    let stream1 = client.order_update_stream().await.expect("failed to create initial order update stream");
+    drop(stream1);
+
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let _stream2 = client.order_update_stream().await.expect("should be re-subscribable after drop");
+}
+
+#[tokio::test]
+async fn global_cancel() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::REQ_GLOBAL_CANCEL);
+
+    client.global_cancel().await.expect("failed to send global cancel");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &global_cancel_request());
+}
+
+fn tagged_cancel() -> crate::orders::OrderCancel {
+    crate::orders::OrderCancel {
+        manual_order_cancel_time: Some(time::macros::datetime!(2026-11-10 9:30 -5)),
+        ext_operator: "TRADER7".to_owned(),
+        manual_order_indicator: Some(1),
+    }
+}
+
+#[tokio::test]
+async fn cancel_order_with_sends_operator_fields() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let _subscription = client.cancel_order_with(1, &tagged_cancel()).await.expect("cancel_order_with failed");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &cancel_order_request().order_id(1).order_cancel(tagged_cancel()));
+}
+
+#[tokio::test]
+async fn cancel_order_with_rejects_request_range_id() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let result = client.cancel_order_with(REQUEST_ID_FLOOR, &tagged_cancel()).await;
+
+    assert!(matches!(result, Err(Error::OrderIdInRequestRange { .. })), "got {:?}", result.err());
+    assert_eq!(request_message_count(&message_bus), 0);
+}
+
+// A bad operator ID fails before anything is sent: on a cancel, TWS would never
+// reply and the order would stick in PendingCancel (#1206).
+#[tokio::test]
+async fn invalid_ext_operator_is_rejected_before_sending() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+    let cancel = crate::orders::OrderCancel {
+        ext_operator: "TRADER_7".to_owned(),
+        ..Default::default()
+    };
+    let contract = Contract::stock("AAPL").build();
+    let mut order = order_builder::limit_order(Action::Buy, 1.0, 1.0);
+    order.ext_operator = "TRADER_7".to_owned();
+
+    let rejected = |result: Result<(), Error>, what: &str| {
+        assert!(
+            matches!(result, Err(Error::Validation(ValidationError::InvalidField { .. }))),
+            "{what}: {result:?}"
+        )
+    };
+    rejected(client.cancel_order_with(41, &cancel).await.map(drop), "cancel_order_with");
+    rejected(client.global_cancel_with(&cancel).await, "global_cancel_with");
+    rejected(client.place_order(41, &contract, &order).await.map(drop), "place_order");
+    rejected(client.submit_order(41, &contract, &order).await, "submit_order");
+    assert_eq!(request_message_count(&message_bus), 0);
+}
+
+// `OcaType::None` is left off the wire, and TWS takes a named group sent with no type as
+// `ReduceWithoutBlock` (#1361), so every place-order path, and the order builder (#1454),
+// rejects the pair before sending.
+#[tokio::test]
+async fn oca_group_without_a_type_is_rejected_before_sending() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+    let contract = Contract::stock("AAPL").build();
+    let order = Order {
+        oca_group: "G".into(),
+        oca_type: OcaType::None,
+        ..order_builder::limit_order(Action::Buy, 1.0, 1.0)
+    };
+
+    let rejected = |result: Result<(), Error>, what: &str| {
+        assert!(
+            matches!(
+                result,
+                Err(Error::Validation(ValidationError::InvalidField {
+                    field: "Order::oca_type",
+                    ..
+                }))
+            ),
+            "{what}: {result:?}"
+        )
+    };
+    rejected(client.place_order(41, &contract, &order).await.map(drop), "place_order");
+    rejected(client.submit_order(41, &contract, &order).await, "submit_order");
+    rejected(client.submit_orders([(41, &contract, &order)]).await, "submit_orders");
+    rejected(
+        client
+            .order(&contract)
+            .buy(1)
+            .limit(1.0)
+            .oca_group("G", OcaType::None)
+            .submit()
+            .await
+            .map(drop),
+        "OrderBuilder::submit",
+    );
+    rejected(
+        client
+            .order(&contract)
+            .buy(1)
+            .limit(1.0)
+            .oca_group("G", OcaType::None)
+            .analyze()
+            .await
+            .map(drop),
+        "OrderBuilder::analyze",
+    );
+    assert_eq!(request_message_count(&message_bus), 0);
+}
+
+#[tokio::test]
+async fn global_cancel_with_sends_operator_fields() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus.clone(), server_versions::REQ_GLOBAL_CANCEL);
+
+    client.global_cancel_with(&tagged_cancel()).await.expect("global_cancel_with failed");
+
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &global_cancel_request().order_cancel(tagged_cancel()));
+}
+
+// Covers the `Client::order` delegate only. Field-by-field builder semantics are
+// asserted in orders/builder/tests.rs against a mock client; what is unique here
+// is that the entry point binds the real `Client` and the given contract.
+#[tokio::test]
+async fn order_entry_point_builds_order() {
+    let (client, _) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+
+    let order = client.order(&contract).buy(100).limit(50.0).build().expect("build failed");
+
+    assert_eq!(order.action, Action::Buy);
+    assert_eq!(order.limit_price, Some(50.0));
+}
+
+// Async twin of `analyze_surfaces_rejected_what_if_order`; see that test for why
+// this path is otherwise uncovered.
+#[tokio::test]
+async fn analyze_surfaces_rejected_what_if_order() {
+    let (client, _bus) =
+        create_test_client_with_ordered_proto_responses(vec![proto_error_response(9000, 201, "Order rejected - reason:Insufficient buying power")]);
+    let contract = Contract::stock("AAPL").build();
+
+    let err = client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .analyze()
+        .await
+        .expect_err("a rejected what-if order must surface the rejection");
+    assert_tws_error_message(err, 201, "Insufficient buying power");
+}
+
+// Async twin of `analyze_returns_order_state_for_the_matching_order`; see the
+// blocking test for why this replaced a mock-client shadow.
+#[tokio::test]
+async fn analyze_returns_order_state_for_the_matching_order() {
+    let (client, bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
+        IncomingMessages::OpenOrder,
+        open_order().order_id(9090).status(OrderStatusKind::PreSubmitted).encode_proto(),
+    )]);
+    client.id_manager().raise_order_id(OrderId::from(9090));
+    let contract = Contract::stock("AAPL").build();
+
+    let state = client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .analyze()
+        .await
+        .expect("analyze should succeed");
+    assert_eq!(state.status, OrderStatusKind::PreSubmitted);
+
+    let request: crate::proto::PlaceOrderRequest = decode_request_proto(&bus, 0);
+    assert_eq!(request.order.expect("request carries an order").what_if, Some(true));
+}
+
+#[tokio::test]
+async fn analyze_reports_end_of_stream_when_no_order_arrives() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![]);
+    let contract = Contract::stock("AAPL").build();
+
+    let result = client.order(&contract).buy(100).limit(50.0).analyze().await;
+    assert!(matches!(result, Err(Error::UnexpectedEndOfStream)), "got {result:?}");
+}
+
+// Async twin of `analyze_waits_past_the_warning_only_frame`.
+#[tokio::test]
+async fn analyze_waits_past_the_warning_only_frame() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(9090)
+                .status(OrderStatusKind::PreSubmitted)
+                .commission_and_fees(0.0)
+                .warning_text("If your order is not immediately executable")
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(9090)
+                .status(OrderStatusKind::PreSubmitted)
+                .initial_margin_before(257638.32)
+                .commission_and_fees(1.00003)
+                .encode_proto(),
+        ),
+    ]);
+    client.id_manager().raise_order_id(OrderId::from(9090));
+    let contract = Contract::stock("AAPL").build();
+
+    let state = client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .analyze()
+        .await
+        .expect("analyze should succeed");
+
+    assert_eq!(state.initial_margin_before, Some(257638.32));
+    assert_eq!(state.commission_and_fees, Some(1.00003));
+    assert_eq!(state.warning_text, "If your order is not immediately executable");
+}
+
+// Async twin of `analyze_surfaces_the_rejection_after_an_over_margin_frame`.
+#[tokio::test]
+async fn analyze_surfaces_the_rejection_after_an_over_margin_frame() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(9090)
+                .status(OrderStatusKind::PreSubmitted)
+                .initial_margin_before(257664.09)
+                .suggested_size("4000")
+                .encode_proto(),
+        ),
+        proto_error_response(9090, 201, "Order rejected - reason:YOUR ORDER IS NOT ACCEPTED."),
+    ]);
+    client.id_manager().raise_order_id(OrderId::from(9090));
+    let contract = Contract::stock("AAPL").build();
+
+    let err = client
+        .order(&contract)
+        .buy(10_000_000)
+        .limit(1.0)
+        .analyze()
+        .await
+        .expect_err("an over-margin what-if order must surface the rejection");
+
+    assert_tws_error_message(err, 201, "YOUR ORDER IS NOT ACCEPTED");
+}
+
+// Async twin of `analyze_order_sends_a_what_if_copy_under_the_given_order_id`.
+#[tokio::test]
+async fn analyze_order_sends_a_what_if_copy_under_the_given_order_id() {
+    let (client, bus) = create_test_client_with_ordered_proto_responses(vec![
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(9090)
+                .status(OrderStatusKind::PreSubmitted)
+                .commission_and_fees(0.0)
+                .warning_text("If your order is not immediately executable")
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::OpenOrder,
+            open_order()
+                .order_id(9090)
+                .status(OrderStatusKind::PreSubmitted)
+                .initial_margin_before(257638.32)
+                .commission_and_fees(1.00003)
+                .encode_proto(),
+        ),
+    ]);
+    let contract = Contract::stock("AAPL").build();
+    let mut order = order_builder::limit_order(Action::Buy, 10.0, 100.0);
+    order.order_id = 77;
+
+    let state = client.analyze_order(9090, &contract, &order).await.expect("analyze_order should succeed");
+
+    let request: crate::proto::PlaceOrderRequest = decode_request_proto(&bus, 0);
+    assert_eq!(request.order_id, Some(9090));
+    assert_eq!(request.order.expect("request carries an order").what_if, Some(true));
+    assert_eq!(state.initial_margin_before, Some(257638.32));
+    assert_eq!(state.commission_and_fees, Some(1.00003));
+    assert_eq!(state.warning_text, "If your order is not immediately executable");
+    assert!(!order.what_if, "the caller's order keeps what_if unset");
+    assert_eq!(order.order_id, 77);
+    assert_eq!(client.next_order_id(), 9091, "a later order cannot reuse the what-if's id");
+}
+
+// The `submit` family, against `Client::stubbed` rather than a mock client that
+// carried its own copy of each method. The shadows dated from before the
+// builder had a real seam to test against; #735 moved `analyze` off its shadow
+// after one of them turned out to carry the very bug the PR was fixing.
+
+#[tokio::test]
+async fn submit_assigns_the_next_order_id_and_sends_the_order() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(9100));
+    let contract = Contract::stock("AAPL").build();
+
+    let order_id = client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .submit()
+        .await
+        .expect("submit should succeed");
+    assert_eq!(order_id, 9100);
+
+    assert_eq!(request_message_count(&bus), 1);
+    let request: crate::proto::PlaceOrderRequest = decode_request_proto(&bus, 0);
+    assert_eq!(request.order_id, Some(9100));
+    let order = request.order.expect("request carries an order");
+    assert_eq!(order.action.as_deref(), Some("BUY"));
+    assert_eq!(order.order_type.as_deref(), Some("LMT"));
+    assert_eq!(order.lmt_price, Some(50.0));
+    assert!(!order.what_if.unwrap_or_default(), "submit is not a what-if order");
+}
+
+#[tokio::test]
+async fn submit_rejects_an_invalid_order_before_sending() {
+    let (client, bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+
+    let err = client
+        .order(&contract)
+        .buy(-100)
+        .market()
+        .submit()
+        .await
+        .expect_err("a negative quantity is invalid");
+    assert!(
+        matches!(err, crate::Error::Validation(ValidationError::InvalidQuantity(q)) if q == -100.0),
+        "got {err:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0, "an invalid order must not reach the wire");
+}
+
+#[tokio::test]
+async fn submit_all_reserves_three_ids_and_wires_the_bracket() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(9200));
+    let contract = Contract::stock("AAPL").build();
+
+    let ids = client
+        .order(&contract)
+        .buy(100)
+        .good_till_canceled()
+        .bracket()
+        .entry_limit(50.0)
+        .take_profit(55.0)
+        .stop_loss(45.0)
+        .submit_all()
+        .await
+        .expect("bracket submission should succeed");
+
+    assert_eq!((ids.parent, ids.take_profit, ids.stop_loss), (9200, 9201, 9202));
+    assert_eq!(request_message_count(&bus), 3);
+
+    let orders: Vec<crate::proto::Order> = (0..3)
+        .map(|i| {
+            decode_request_proto::<crate::proto::PlaceOrderRequest>(&bus, i)
+                .order
+                .expect("request carries an order")
+        })
+        .collect();
+
+    // Parent first, then the two children pointing back at it. A proto field
+    // at its default is omitted on the wire, so read them through unwrap_or_default.
+    assert_eq!(
+        orders.iter().map(|o| o.parent_id.unwrap_or_default()).collect::<Vec<_>>(),
+        vec![0, 9200, 9200]
+    );
+
+    // Only the last order transmits, so TWS receives the trio atomically.
+    assert_eq!(
+        orders.iter().map(|o| o.transmit.unwrap_or_default()).collect::<Vec<_>>(),
+        vec![false, false, true]
+    );
+
+    // Time in force propagates from the parent builder to all three.
+    for order in &orders {
+        assert_eq!(order.tif.as_deref(), Some("GTC"));
+    }
+
+    assert_eq!(orders[1].action.as_deref(), Some("SELL"));
+    assert_eq!(orders[1].lmt_price, Some(55.0));
+    assert_eq!(orders[2].order_type.as_deref(), Some("STP"));
+    assert_eq!(orders[2].aux_price, Some(45.0));
+}
+
+#[tokio::test]
+async fn submit_oca_orders_numbers_each_order_and_sets_the_group() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(9300));
+    let apple = Contract::stock("AAPL").build();
+    let microsoft = Contract::stock("MSFT").build();
+
+    // No group on the first; a different one on the second, which the call overwrites.
+    let first = client.order(&apple).buy(100).limit(50.0).build().expect("order should build");
+    let second = client
+        .order(&microsoft)
+        .buy(100)
+        .limit(45.0)
+        .oca_group("Other", OcaType::ReduceWithBlock)
+        .build()
+        .expect("order should build");
+
+    let ids = client
+        .submit_oca_orders("TestOCA", OcaType::CancelWithBlock, vec![(apple, first), (microsoft, second)])
+        .await
+        .expect("OCA submission should succeed");
+
+    assert_eq!(ids, vec![9300, 9301]);
+    assert_eq!(request_message_count(&bus), 2);
+
+    for (i, id) in ids.iter().enumerate() {
+        let request: crate::proto::PlaceOrderRequest = decode_request_proto(&bus, i);
+        assert_eq!(request.order_id, Some(*id));
+        let order = request.order.expect("request carries an order");
+        assert_eq!(order.oca_group.as_deref(), Some("TestOCA"));
+        assert_eq!(order.oca_type, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn submit_oca_orders_rejects_an_empty_group() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(9300));
+    let contract = Contract::stock("AAPL").build();
+    let order = client.order(&contract).buy(100).limit(50.0).build().expect("order should build");
+
+    let result = client.submit_oca_orders("", OcaType::CancelWithBlock, vec![(contract, order)]).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(Error::Validation(ValidationError::InvalidField {
+                field: "Order::oca_group",
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0);
+    assert_eq!(client.next_order_id(), 9300, "no id is taken for a rejected group");
+}
+
+#[tokio::test]
+async fn submit_oca_orders_rejects_oca_type_none() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(9300));
+    let contract = Contract::stock("AAPL").build();
+    let order = client.order(&contract).buy(100).limit(50.0).build().expect("order should build");
+
+    let result = client.submit_oca_orders("TestOCA", OcaType::None, vec![(contract, order)]).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(Error::Validation(ValidationError::InvalidField {
+                field: "Order::oca_type",
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0);
+    assert_eq!(client.next_order_id(), 9300, "no id is taken for a rejected type");
+}
+
+/// The second order fails its id check, so neither goes out: the first must not be left live
+/// on its own.
+#[tokio::test]
+async fn submit_oca_orders_sends_nothing_when_a_later_order_fails() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(REQUEST_ID_FLOOR - 1));
+    let apple = Contract::stock("AAPL").build();
+    let microsoft = Contract::stock("MSFT").build();
+    let first = client.order(&apple).buy(100).limit(50.0).build().expect("order should build");
+    let second = client.order(&microsoft).buy(100).limit(45.0).build().expect("order should build");
+
+    let result = client
+        .submit_oca_orders("TestOCA", OcaType::CancelWithBlock, vec![(apple, first), (microsoft, second)])
+        .await;
+
+    assert!(
+        matches!(result, Err(Error::OrderIdInRequestRange { order_id }) if order_id == REQUEST_ID_FLOOR),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+/// The take-profit's id fails its check after the parent's passes, so no leg goes out: a held
+/// parent must not be left at TWS.
+#[tokio::test]
+async fn submit_all_sends_nothing_when_a_later_leg_fails() {
+    let (client, bus) = create_test_client();
+    client.id_manager().raise_order_id(OrderId::from(REQUEST_ID_FLOOR - 1));
+    let contract = Contract::stock("AAPL").build();
+
+    let result = client
+        .order(&contract)
+        .buy(100)
+        .bracket()
+        .entry_limit(50.0)
+        .take_profit(55.0)
+        .stop_loss(45.0)
+        .submit_all()
+        .await;
+
+    assert!(
+        matches!(result, Err(Error::OrderIdInRequestRange { order_id }) if order_id == REQUEST_ID_FLOOR),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+/// A send that fails partway through a bracket reports which legs may be at TWS: every leg up to
+/// and including the one whose write failed. Table: messages allowed through before the failure.
+#[tokio::test]
+async fn submit_all_reports_the_legs_sent_when_a_send_fails() {
+    let cases = [
+        ("parent's write fails", 0, vec![9200], vec![9201, 9202]),
+        ("take-profit's write fails", 1, vec![9200, 9201], vec![9202]),
+        ("stop-loss's write fails", 2, vec![9200, 9201, 9202], vec![]),
+    ];
+    for (label, sends_before_failure, expected_sent, expected_not_sent) in cases {
+        let bus = Arc::new(MessageBusStub::default().with_sends_failing_after(sends_before_failure));
+        let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+        client.id_manager().raise_order_id(OrderId::from(9200));
+        let contract = Contract::stock("AAPL").build();
+
+        let result = client
+            .order(&contract)
+            .buy(100)
+            .bracket()
+            .entry_limit(50.0)
+            .take_profit(55.0)
+            .stop_loss(45.0)
+            .submit_all()
+            .await;
+
+        match result {
+            Err(Error::OrdersPartiallySent { sent, not_sent, source }) => {
+                assert_eq!(sent, expected_sent, "{label}");
+                assert_eq!(not_sent, expected_not_sent, "{label}");
+                assert!(matches!(*source, Error::ConnectionReset), "{label}: {source:?}");
+            }
+            other => panic!("{label}: expected OrdersPartiallySent, got {other:?}"),
+        }
+        assert_eq!(
+            request_message_count(&bus),
+            sends_before_failure + 1,
+            "{label}: no write after the failed one"
+        );
+    }
+}
+
+#[tokio::test]
+async fn submit_oca_orders_reports_the_orders_sent_when_a_send_fails() {
+    let bus = Arc::new(MessageBusStub::default().with_sends_failing_after(1));
+    let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+    client.id_manager().raise_order_id(OrderId::from(9300));
+    let apple = Contract::stock("AAPL").build();
+    let microsoft = Contract::stock("MSFT").build();
+    let first = client.order(&apple).buy(100).limit(50.0).build().expect("order should build");
+    let second = client.order(&microsoft).buy(100).limit(45.0).build().expect("order should build");
+
+    let result = client
+        .submit_oca_orders("TestOCA", OcaType::CancelWithBlock, vec![(apple, first), (microsoft, second)])
+        .await;
+
+    assert!(
+        matches!(&result, Err(Error::OrdersPartiallySent { sent, not_sent, .. }) if *sent == [9300, 9301] && not_sent.is_empty()),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn submit_orders_sends_each_order_as_given() {
+    let (client, bus) = create_test_client();
+    let orders = linked_orders();
+
+    client.submit_orders(as_batch(&orders)).await.expect("batch sends");
+
+    assert_batch_requests(&bus, &orders, 3);
+    assert_eq!(client.next_order_id(), 9410, "the generator moves past the highest id");
+}
+
+/// Nothing is rewritten: a batch whose last order is held goes out held.
+#[tokio::test]
+async fn submit_orders_leaves_transmit_as_given() {
+    let (client, bus) = create_test_client();
+    let mut orders = linked_orders();
+    orders[2].2.transmit = false;
+
+    client.submit_orders(as_batch(&orders)).await.expect("batch sends");
+
+    assert_batch_requests(&bus, &orders, 3);
+}
+
+#[tokio::test]
+async fn submit_orders_sends_nothing_for_an_empty_batch() {
+    let (client, bus) = create_test_client();
+
+    client.submit_orders(Vec::<(i32, &Contract, &Order)>::new()).await.expect("empty batch");
+
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+/// Each case fails one order's checks; none of the batch goes out, including the orders before it.
+#[tokio::test]
+async fn submit_orders_sends_nothing_when_an_order_fails_its_checks() {
+    let cases = [("repeated id", LINKED_ORDER_IDS[1]), ("id 0", 0), ("request-range id", REQUEST_ID_FLOOR)];
+    for (label, last_id) in cases {
+        let (client, bus) = create_test_client();
+        let mut orders = linked_orders();
+        orders[2].0 = last_id;
+
+        let err = client.submit_orders(as_batch(&orders)).await.expect_err(label);
+
+        let rejected = match &err {
+            Error::Validation(ValidationError::InvalidField { field: "OrderId", value, .. }) => *value == last_id.to_string(),
+            Error::OrderIdInRequestRange { order_id } => *order_id == last_id,
+            _ => false,
+        };
+        assert!(rejected, "{label}: {err:?}");
+        assert!(err.is_unsent(), "{label}");
+        assert_eq!(request_message_count(&bus), 0, "{label}");
+    }
+}
+
+/// A send failing at each position reports every order up to the failed one as possibly at TWS.
+#[tokio::test]
+async fn submit_orders_reports_the_orders_sent_when_a_send_fails() {
+    for sends_before_failure in 0..LINKED_ORDER_IDS.len() {
+        let bus = Arc::new(MessageBusStub::default().with_sends_failing_after(sends_before_failure));
+        let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+        let orders = linked_orders();
+
+        let err = client.submit_orders(as_batch(&orders)).await.expect_err("send fails");
+
+        let Error::OrdersPartiallySent { sent, not_sent, source } = err else {
+            panic!("{sends_before_failure}: expected OrdersPartiallySent, got {err:?}");
+        };
+        let (expected_sent, expected_not_sent) = LINKED_ORDER_IDS.split_at(sends_before_failure + 1);
+        assert_eq!(sent, expected_sent);
+        assert_eq!(not_sent, expected_not_sent);
+        assert!(matches!(*source, Error::ConnectionReset), "{source:?}");
+        assert_batch_requests(&bus, &orders, sends_before_failure + 1);
+    }
+}
+
+#[tokio::test]
+async fn submit_orders_returns_a_refused_first_send_bare() {
+    let bus = Arc::new(MessageBusStub::default().with_refused_sends());
+    let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+    let orders = linked_orders();
+
+    let err = client.submit_orders(as_batch(&orders)).await.expect_err("refused");
+
+    assert!(matches!(err, Error::Reconnecting), "{err:?}");
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+#[tokio::test]
+async fn dropping_submit_orders_stops_after_the_write_in_flight() {
+    let bus = Arc::new(MessageBusStub::default().with_stalled_sends());
+    let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+    let orders = linked_orders();
+
+    let mut submitting = Box::pin(client.submit_orders(as_batch(&orders)));
+    assert!(futures::poll!(&mut submitting).is_pending());
+    drop(submitting);
+
+    assert_batch_requests(&bus, &orders, 1);
+}
+
+#[tokio::test]
+async fn submit_order_rejects_order_id_zero() {
+    let (client, bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+    let order = client.order(&contract).buy(100).limit(50.0).build().expect("order should build");
+
+    let result = client.submit_order(0, &contract, &order).await;
+
+    assert!(
+        matches!(result, Err(Error::Validation(ValidationError::InvalidField { field: "OrderId", .. }))),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+/// A single order is not a batch: its send failure comes back as is.
+#[tokio::test]
+async fn submit_order_returns_a_failed_send_unwrapped() {
+    let bus = Arc::new(MessageBusStub::default().with_failing_sends());
+    let client = Client::stubbed(bus.clone(), server_versions::SIZE_RULES);
+    let contract = Contract::stock("AAPL").build();
+    let order = client.order(&contract).buy(100).limit(50.0).build().expect("order should build");
+
+    let result = client.submit_order(9400, &contract, &order).await;
+
+    assert!(matches!(result, Err(Error::ConnectionReset)), "{result:?}");
+}
+
+#[tokio::test]
+async fn build_does_not_reach_the_wire() {
+    let (client, bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+
+    let order = client
+        .order(&contract)
+        .sell(100)
+        .trailing_stop(TrailBy::Percent(5.0), 95.0)
+        .build()
+        .expect("order should build");
+
+    assert_eq!(order.order_type, Some(OrderType::TrailingStop));
+    assert_eq!(order.trailing_percent, Some(5.0));
+    assert_eq!(order.trail_stop_price, Some(95.0));
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+#[tokio::test]
+async fn submit_carries_algo_parameters_to_the_wire() {
+    // The mock-client shadow asserted this against a captured `Order` struct;
+    // at the real seam the assertion is what TWS receives.
+    let (client, bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+
+    client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .algo("VWAP")
+        .algo_param("startTime", "09:30:00")
+        .algo_param("endTime", "16:00:00")
+        .submit()
+        .await
+        .expect("submit should succeed");
+
+    let order = decode_request_proto::<crate::proto::PlaceOrderRequest>(&bus, 0)
+        .order
+        .expect("request carries an order");
+    assert_eq!(order.algo_strategy.as_deref(), Some("VWAP"));
+    assert_eq!(order.algo_params.get("startTime").map(String::as_str), Some("09:30:00"));
+    assert_eq!(order.algo_params.get("endTime").map(String::as_str), Some("16:00:00"));
+}
+
+#[tokio::test]
+async fn submit_rejects_a_non_finite_price_before_sending() {
+    let (client, bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+
+    let err = client
+        .order(&contract)
+        .buy(100)
+        .limit(f64::NAN)
+        .submit()
+        .await
+        .expect_err("NaN is not a price");
+    assert!(err.to_string().contains("Invalid price"), "got {err}");
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+#[tokio::test]
+async fn order_update_stream_delivers_order_binding() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::OrderBound,
+        order_bound().encode_proto(),
+    )]));
+    let client = Client::stubbed(message_bus, server_versions::PROTOBUF_REST_MESSAGES_3);
+    let mut stream = client.order_update_stream().await.unwrap();
+    let Some(Ok(SubscriptionItem::Data(OrderUpdate::OrderBound(bound)))) = stream.next().await else {
+        panic!("expected an order binding notification");
+    };
+    assert_eq!(
+        bound,
+        crate::orders::OrderBound {
+            perm_id: 9_876_543_210,
+            client_id: 0,
+            order_id: 42
+        }
+    );
+}
+
+#[tokio::test]
+async fn preset_legs_submit_one_request_with_attached_ids() {
+    let (client, bus) = crate::common::test_utils::helpers::create_test_client_with_version(server_versions::ATTACHED_ORDERS);
+    client.id_manager().raise_order_id(OrderId::from(9400));
+    let contract = Contract::stock("AAPL").build();
+
+    let ids = client
+        .order(&contract)
+        .buy(100)
+        .limit(50.0)
+        .preset_stop_loss()
+        .preset_profit_taker()
+        .submit()
+        .await
+        .expect("submission should succeed");
+
+    assert_eq!(ids.parent, 9400);
+    assert_eq!(ids.stop_loss, Some(9401));
+    assert_eq!(ids.profit_taker, Some(9402));
+
+    // One request: TWS creates the children from the parent.
+    assert_eq!(request_message_count(&bus), 1);
+    let request = decode_request_proto::<crate::proto::PlaceOrderRequest>(&bus, 0);
+    assert_eq!(request.order_id, Some(9400));
+    assert_eq!(
+        request.attached_orders,
+        Some(crate::proto::AttachedOrders {
+            sl_order_id: Some(9401),
+            sl_order_type: Some("PRESET".to_string()),
+            pt_order_id: Some(9402),
+            pt_order_type: Some("PRESET".to_string()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn preset_legs_rejected_below_attached_orders_gate() {
+    let (client, bus) = crate::common::test_utils::helpers::create_test_client_with_version(server_versions::ATTACHED_ORDERS - 1);
+    let contract = Contract::stock("AAPL").build();
+
+    let result = client.order(&contract).buy(100).limit(50.0).preset_stop_loss().submit().await;
+
+    match result {
+        Err(Error::ServerVersion { required, .. }) => assert_eq!(required, server_versions::ATTACHED_ORDERS),
+        other => panic!("expected ServerVersion error, got {other:?}"),
+    }
+    assert_eq!(request_message_count(&bus), 0);
+}
+
+/// Order ids in the request range are refused before anything is sent: their
+/// frames would route as a request's (#789).
+#[tokio::test]
+async fn order_entry_points_reject_request_range_ids() {
+    let floor = REQUEST_ID_FLOOR;
+    let (client, message_bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::market_order(Action::Buy, 100.0);
+    let with_parent = crate::orders::Order {
+        parent_id: floor,
+        ..order.clone()
+    };
+    let rejected = |result: Result<(), Error>, what: &str| assert!(matches!(result, Err(Error::OrderIdInRequestRange { .. })), "{what}: {result:?}");
+
+    rejected(client.place_order(floor, &contract, &order).await.map(|_| ()), "place_order");
+    rejected(client.place_order(1, &contract, &with_parent).await.map(|_| ()), "place_order parent_id");
+    rejected(client.submit_order(floor, &contract, &order).await, "submit_order");
+    rejected(client.cancel_order(floor).await.map(|_| ()), "cancel_order");
+    rejected(client.order_status_stream(floor).await.map(|_| ()), "order_status_stream");
+    rejected(client.wait_for_fill(floor, std::time::Duration::ZERO).await.map(|_| ()), "wait_for_fill");
+    rejected(client.find_order(floor, std::time::Duration::ZERO).await.map(|_| ()), "find_order");
+
+    client.id_manager().raise_order_id(OrderId::from(floor));
+    rejected(
+        client.exercise_options(&contract).exercise(1).place().await.map(|_| ()),
+        "exercise_options",
+    );
+
+    assert_eq!(request_message_count(&message_bus), 0, "nothing reaches the wire");
+}
+
+/// Order id -1 is refused before anything is sent: TWS sends its replies for -1 under the "no id"
+/// value, so the call's subscription would never see them (live 2026-11-30). Other negative ids
+/// pass, since TWS creates hedge children under them.
+#[tokio::test]
+async fn order_entry_points_reject_order_id_minus_one() {
+    let (client, message_bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::market_order(Action::Buy, 100.0);
+    let with_parent = crate::orders::Order {
+        parent_id: -1,
+        ..order.clone()
+    };
+    let rejected = |result: Result<(), Error>, what: &str| {
+        assert!(
+            matches!(&result, Err(Error::Validation(ValidationError::InvalidField { field: "OrderId", .. }))),
+            "{what}: {result:?}"
+        )
+    };
+
+    rejected(client.place_order(-1, &contract, &order).await.map(|_| ()), "place_order");
+    rejected(client.place_order(1, &contract, &with_parent).await.map(|_| ()), "place_order parent_id");
+    rejected(client.submit_order(-1, &contract, &order).await, "submit_order");
+    rejected(client.submit_orders([(-1, &contract, &order)]).await, "submit_orders");
+    rejected(client.cancel_order(-1).await.map(|_| ()), "cancel_order");
+    rejected(
+        client.cancel_order_with(-1, &crate::orders::OrderCancel::default()).await.map(|_| ()),
+        "cancel_order_with",
+    );
+    rejected(client.order_status_stream(-1).await.map(|_| ()), "order_status_stream");
+    rejected(client.wait_for_fill(-1, std::time::Duration::ZERO).await.map(|_| ()), "wait_for_fill");
+    rejected(client.find_order(-1, std::time::Duration::ZERO).await.map(|_| ()), "find_order");
+
+    assert_eq!(request_message_count(&message_bus), 0, "nothing reaches the wire");
+}
+
+/// A server answer in the request range is refused, and does not raise the
+/// local order-id generator into it (#789).
+#[tokio::test]
+async fn next_valid_order_id_rejects_request_range() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
+        IncomingMessages::NextValidId,
+        next_valid_id().order_id(REQUEST_ID_FLOOR).encode_proto(),
+    )]);
+
+    let result = client.next_valid_order_id().await;
+    assert!(
+        matches!(result, Err(Error::OrderIdInRequestRange { order_id }) if order_id == REQUEST_ID_FLOOR),
+        "{result:?}"
+    );
+    assert!(client.next_order_id() < REQUEST_ID_FLOOR, "generator raised into the request range");
+}
+
+/// The order methods take `impl Into<OrderId>`: ids from `BracketOrderIds`
+/// and `AttachedOrderIds` pass straight in, as do plain `i32`s.
+#[tokio::test]
+async fn order_methods_accept_typed_order_ids() {
+    let (client, message_bus) = create_test_client();
+    let contract = Contract::stock("AAPL").build();
+    let ids = crate::orders::BracketOrderIds::new(41, 42, 43);
+    let order = order_builder::market_order(Action::Buy, 100.0);
+
+    client.submit_order(ids.parent, &contract, &order).await.expect("submit_order");
+    let _cancel = client.cancel_order(ids.take_profit).await.expect("cancel_order");
+    let _placed = client.place_order(ids.stop_loss, &contract, &order).await.expect("place_order");
+
+    let placed_id = |index| decode_request_proto::<crate::proto::PlaceOrderRequest>(&message_bus, index).order_id;
+    assert_eq!(placed_id(0), Some(41), "submit_order");
+    assert_request(&message_bus, 1, &cancel_order_request().order_id(42));
+    assert_eq!(placed_id(2), Some(43), "place_order");
+
+    assert_eq!(order_builder::market_f_hedge(ids.parent, Action::Sell).parent_id, 41);
+    let bracket = order_builder::bracket_order(
+        ids.parent,
+        Action::Buy,
+        100.0,
+        BracketPrices {
+            entry: 50.0,
+            take_profit: 55.0,
+            stop_loss: 45.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(bracket[1].parent_id, 41, "bracket_order");
+}
+
+#[tokio::test]
+async fn wait_for_fill_waits_through_partial_fills() {
+    let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![
+        order_status_response(order_status().status(OrderStatusKind::Submitted).filled(0.0).remaining(100.0)),
+        order_status_response(order_status().status(OrderStatusKind::Submitted).filled(40.0).remaining(60.0)),
+        order_status_response(order_status().status(OrderStatusKind::Filled).filled(100.0).remaining(0.0)),
+    ]);
+
+    let outcome = client.wait_for_fill(13, Duration::from_secs(5)).await.unwrap();
+
+    assert!(matches!(&outcome, OrderOutcome::Filled(s) if s.filled == 100.0), "{outcome:?}");
+    assert_eq!(request_message_count(&message_bus), 0, "waiting writes nothing");
+}
+
+#[tokio::test]
+async fn wait_for_fill_times_out_with_last_status() {
+    let (client, _) = create_test_client_with_ordered_proto_responses(vec![order_status_response(
+        order_status().status(OrderStatusKind::Submitted).filled(40.0).remaining(60.0),
+    )]);
+
+    let outcome = client.wait_for_fill(13, Duration::from_millis(20)).await.unwrap();
+
+    assert!(matches!(&outcome, OrderOutcome::TimedOut(Some(s)) if s.filled == 40.0), "{outcome:?}");
+}
+
+/// No status seen for the order (e.g. placed on an earlier connection): the
+/// wait asks TWS for this client's open orders, then waits as usual.
+#[tokio::test]
+async fn wait_for_fill_asks_for_open_orders_when_status_unseen() {
+    let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![]);
+
+    let outcome = client.wait_for_fill(13, Duration::from_millis(20)).await.unwrap();
+
+    assert_eq!(outcome, OrderOutcome::TimedOut(None));
+    assert_eq!(request_message_count(&message_bus), 1);
+    assert_request(&message_bus, 0, &open_orders_request());
+}
+
+/// An order TWS refuses with an error and no status (live: ES limit off the
+/// tick, 110) ends the wait at once instead of timing out.
+#[tokio::test]
+async fn wait_for_fill_reports_rejection_without_status() {
+    let (client, _) = create_test_client_with_ordered_proto_responses(vec![proto_error_response(
+        13,
+        110,
+        "The price does not conform to the minimum price variation for this contract.",
+    )]);
+
+    let outcome = client.wait_for_fill(13, Duration::from_secs(5)).await.unwrap();
+
+    assert!(matches!(&outcome, OrderOutcome::Rejected(n) if n.code == 110), "{outcome:?}");
+}
+
+/// TWS lost its connection to IB and named the order in a 1104 after its
+/// ApiPending status (live 2026-11-26): the wait ends with `PendingCreation`
+/// instead of timing out on an order TWS never created (#1322).
+#[tokio::test]
+async fn wait_for_fill_reports_pending_creation() {
+    let (client, _) = create_test_client_with_ordered_proto_responses(vec![
+        order_status_response(order_status().status(OrderStatusKind::ApiPending).filled(0.0).remaining(1.0)),
+        proto_error_response(-1, crate::messages::ORDER_CREATION_PENDING_CODE, "Pending to create 1 orders: 13"),
+    ]);
+
+    let outcome = client.wait_for_fill(13, std::time::Duration::from_secs(5)).await.unwrap();
+
+    assert!(
+        matches!(&outcome, OrderOutcome::PendingCreation(n) if n.pending_order_ids() == Some(vec![13])),
+        "{outcome:?}"
+    );
+}
+
+/// An order with no status of this client's is looked up: a terminal open
+/// row is not the answer, and a read error ends the wait.
+#[tokio::test]
+async fn wait_for_fill_reads_its_lookup() {
+    for case in crate::orders::common::test_tables::wait_for_fill_lookup_cases() {
+        let message_bus = Arc::new(MessageBusStub::with_responses_per_request(case.replies));
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES).with_client_id(7);
+
+        let result = client.wait_for_fill(13, std::time::Duration::from_secs(5)).await;
+
+        assert!((case.expected)(&result), "{}: {result:?}", case.name);
+        assert_eq!(request_message_count(&message_bus), 2, "{}", case.name);
+        assert_request(&message_bus, 0, &open_orders_request());
+        assert_request(&message_bus, 1, &completed_orders_request().api_only(false));
+    }
+}
+
+/// A rejection the status stream carries as a notice is unsettled: it may
+/// have refused a modify of an order this connection has no status for
+/// (#1398). The wait looks the order up instead of reporting it. The stub
+/// skips `OrderTaps`, so the notice is put on the status stream directly;
+/// the taps and transport tests cover how a 321 becomes that notice.
+#[tokio::test]
+async fn wait_for_fill_settles_an_unsettled_rejection() {
+    use crate::orders::common::test_tables::{unsettled_rejection, wait_for_fill_unsettled_cases};
+
+    for case in wait_for_fill_unsettled_cases() {
+        let message_bus = Arc::new(MessageBusStub::with_items_then_responses(vec![unsettled_rejection()], case.replies));
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES).with_client_id(7);
+
+        let result = client.wait_for_fill(13, std::time::Duration::from_millis(50)).await;
+
+        assert!((case.expected)(&result), "{}: {result:?}", case.name);
+        assert_eq!(request_message_count(&message_bus), case.requests, "{}", case.name);
+        assert_request(&message_bus, 0, &open_orders_request());
+    }
+}
+
+#[tokio::test]
+async fn wait_for_fill_fails_on_connection_reset() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![]).with_connection_resets(1));
+    let client = Client::stubbed(message_bus, server_versions::SIZE_RULES);
+
+    let result = client.wait_for_fill(13, Duration::from_secs(5)).await;
+
+    assert!(matches!(result, Err(Error::ConnectionReset)), "{result:?}");
+}
+
+#[tokio::test]
+async fn find_order_reports_each_outcome() {
+    for case in crate::orders::common::test_tables::lookup_cases() {
+        let message_bus = Arc::new(MessageBusStub::with_responses_per_request(case.replies));
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+        let result = match case.perm_id {
+            Some(perm_id) => client.find_order_by_perm_id(perm_id, case.within).await,
+            None => client.find_order(13, case.within).await,
+        };
+
+        case.expected.check(case.name, result);
+        assert_eq!(request_message_count(&message_bus), case.requests, "{}", case.name);
+        assert_request(&message_bus, 0, &open_orders_request());
+        for index in 1..case.requests {
+            assert_request(&message_bus, index, &completed_orders_request().api_only(false));
+        }
+    }
+}
+
+#[tokio::test]
+async fn find_order_by_perm_id_finds_a_record_without_an_api_id() {
+    for case in crate::orders::common::test_tables::lookup_cases_without_an_api_id() {
+        let message_bus = Arc::new(MessageBusStub::with_responses_per_request(case.replies));
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES).with_client_id(0);
+
+        let result = client
+            .find_order_by_perm_id(case.perm_id.expect("looked up by perm id"), case.within)
+            .await;
+
+        case.expected.check(case.name, result);
+        assert_eq!(request_message_count(&message_bus), case.requests, "{}", case.name);
+        assert_request(&message_bus, 0, &open_orders_request());
+        assert_request(&message_bus, 1, &completed_orders_request().api_only(false));
+    }
+}
+
+/// Order id 0 names no one order (TWS lists records without an API id under
+/// it), so it is refused before anything is sent.
+#[tokio::test]
+async fn find_order_rejects_order_id_zero() {
+    let (client, message_bus) = create_test_client();
+
+    let result = client.find_order(0, std::time::Duration::ZERO).await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Validation(crate::builder::ValidationError::InvalidField { field: "OrderId", value, .. })) if value == "0"
+        ),
+        "{result:?}"
+    );
+    assert_eq!(request_message_count(&message_bus), 0, "nothing reaches the wire");
+}
+
+/// A perm id of 0 or below would match records that carry none, so it is
+/// refused before anything is sent.
+#[tokio::test]
+async fn find_order_by_perm_id_rejects_a_perm_id_below_one() {
+    let (client, message_bus) = create_test_client();
+
+    for perm_id in [0, -1] {
+        let result = client.find_order_by_perm_id(perm_id, Duration::ZERO).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Validation(crate::builder::ValidationError::InvalidField { field: "perm_id", value, reason }))
+                    if value == &perm_id.to_string() && reason == "permanent order ID must be positive"
+            ),
+            "{perm_id}: {result:?}"
+        );
+    }
+    assert_eq!(request_message_count(&message_bus), 0, "nothing reaches the wire");
+}
+
+/// A reply that does not reach its end marker in time is an error, never
+/// `NotFound`: the open-orders read times out here.
+#[tokio::test]
+async fn find_order_open_orders_timeout_is_an_error() {
+    let message_bus = Arc::new(MessageBusStub::with_responses_per_request(vec![vec![]]).keeping_channels_open());
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES).with_one_shot_timeout(std::time::Duration::from_millis(50));
+
+    let result = client.find_order(13, std::time::Duration::from_secs(5)).await;
+
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert_eq!(request_message_count(&message_bus), 1, "no completed-orders request after the timeout");
+}
+
+/// The bound is a deadline from the call: completed orders are re-read on a
+/// fixed interval until it passes, then the answer is `NotFound`.
+#[tokio::test]
+async fn find_order_rechecks_completed_orders_until_the_bound() {
+    let open = proto_response(IncomingMessages::OpenOrderEnd, open_order_end().encode_proto());
+    let none = proto_response(IncomingMessages::CompletedOrdersEnd, completed_orders_end().encode_proto());
+    let message_bus = Arc::new(MessageBusStub::with_responses_per_request(
+        std::iter::once(vec![open]).chain(std::iter::repeat_n(vec![none], 20)).collect(),
+    ));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+    let started = std::time::Instant::now();
+    let result = client.find_order(13, Duration::from_millis(250)).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, OrderLookup::NotFound);
+    assert!(elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // Completed orders read at 0, 100, 200 and 250 ms; a late wake-up on a
+    // busy machine can merge the last two.
+    let completed_reads = request_message_count(&message_bus) - 1;
+    assert!((3..=4).contains(&completed_reads), "{completed_reads} completed-orders reads");
+}
+
+#[tokio::test]
+async fn order_status_stream_yields_statuses_and_writes_nothing() {
+    let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![
+        order_status_response(order_status().status(OrderStatusKind::Submitted).filled(40.0).remaining(60.0)),
+        order_status_response(order_status().status(OrderStatusKind::Filled).filled(100.0).remaining(0.0)),
+    ]);
+
+    let statuses = crate::subscriptions::SubscriptionItemStreamExt::filter_data(client.order_status_stream(13).await.unwrap());
+    let filled: Vec<f64> = statuses.take(2).map(|status| status.unwrap().filled).collect().await;
+
+    assert_eq!(filled, [40.0, 100.0]);
+    assert_eq!(request_message_count(&message_bus), 0);
+}
+
+// A caller-chosen id must keep later client-allocated ids (next_order_id, the order
+// builder's submit, exercise_options) from reusing it, or TWS reads the later order as a
+// modification of the earlier one.
+#[tokio::test]
+async fn caller_chosen_order_id_raises_the_generator() {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let client = Client::stubbed(message_bus, server_versions::ATTACHED_ORDERS);
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::limit_order(Action::Buy, 1.0, 1.0);
+    let chosen = client.next_order_id() + 1000;
+
+    client.submit_order(chosen, &contract, &order).await.expect("submit_order");
+    assert_eq!(client.id_manager().current_order_id(), chosen + 1);
+
+    let bracket = Order {
+        preset_stop_loss_order_id: Some(chosen + 20),
+        preset_profit_taker_order_id: Some(chosen + 10),
+        ..order_builder::limit_order(Action::Buy, 1.0, 1.0)
+    };
+    let _subscription = client.place_order(chosen + 5, &contract, &bracket).await.expect("place_order");
+    assert_eq!(client.id_manager().current_order_id(), chosen + 21, "past the preset attached-order ids");
+
+    client.submit_order(chosen, &contract, &order).await.expect("modify submit_order");
+    assert_eq!(
+        client.id_manager().current_order_id(),
+        chosen + 21,
+        "a lower id never rewinds the generator"
+    );
+}
+
+// The documented flow: fetch an id from TWS, place it yourself, then let the client allocate.
+// The client-allocated id must not repeat the one already placed.
+#[tokio::test]
+async fn next_valid_order_id_then_submit_order_does_not_reissue_the_id() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
+        IncomingMessages::NextValidId,
+        next_valid_id().order_id(9123).encode_proto(),
+    )]);
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::limit_order(Action::Buy, 1.0, 1.0);
+
+    let order_id = client.next_valid_order_id().await.expect("next_valid_order_id");
+    client.submit_order(order_id, &contract, &order).await.expect("submit_order");
+
+    assert_eq!(client.next_order_id(), order_id + 1);
+}
+
+/// `Error::is_unsent` is `true` only when the failing order call wrote nothing. The converse
+/// doesn't hold: a request refused after the client gave up or shut down writes nothing yet is
+/// `false`, because `ConnectionFailed` and `Shutdown` also end writes already in progress.
+#[tokio::test]
+async fn is_unsent_implies_the_order_call_wrote_nothing() {
+    use futures::future::BoxFuture;
+
+    /// What the stubbed bus does with a write.
+    #[derive(Clone, Copy)]
+    enum Sends {
+        Succeed,
+        /// Recorded, then fails: the request may have reached TWS.
+        Fail,
+        /// Fails with `Reconnecting` without recording, as a request refused while reconnecting.
+        Refuse,
+    }
+    type Call = for<'a> fn(&'a Client) -> BoxFuture<'a, Result<(), Error>>;
+    fn bad_operator() -> crate::orders::OrderCancel {
+        crate::orders::OrderCancel {
+            ext_operator: "TRADER_7".to_owned(),
+            ..Default::default()
+        }
+    }
+    fn limit() -> Order {
+        order_builder::limit_order(Action::Buy, 1.0, 1.0)
+    }
+    fn aapl() -> Contract {
+        Contract::stock("AAPL").build()
+    }
+    let cases: [(&str, Sends, bool, Call); 15] = [
+        ("place_order, id in the request range", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.place_order(REQUEST_ID_FLOOR, &aapl(), &limit()).await.map(drop) })
+        }),
+        ("place_order, bad ext_operator", Sends::Succeed, true, |client| {
+            Box::pin(async move {
+                let order = Order {
+                    ext_operator: "TRADER_7".to_owned(),
+                    ..limit()
+                };
+                client.place_order(41, &aapl(), &order).await.map(drop)
+            })
+        }),
+        ("place_order, field above the server version", Sends::Succeed, true, |client| {
+            Box::pin(async move {
+                let order = Order {
+                    hedge_max_size: Some(10),
+                    ..limit()
+                };
+                client.place_order(41, &aapl(), &order).await.map(drop)
+            })
+        }),
+        ("cancel_order, id in the request range", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.cancel_order(REQUEST_ID_FLOOR).await.map(drop) })
+        }),
+        ("cancel_order_with, bad ext_operator", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.cancel_order_with(41, &bad_operator()).await.map(drop) })
+        }),
+        ("global_cancel_with, bad ext_operator", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.global_cancel_with(&bad_operator()).await })
+        }),
+        ("builder submit, negative quantity", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.order(&aapl()).buy(-100).market().submit().await.map(drop) })
+        }),
+        ("builder analyze, negative quantity", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.order(&aapl()).buy(-100).market().analyze().await.map(drop) })
+        }),
+        ("exercise_options, zero quantity", Sends::Succeed, true, |client| {
+            Box::pin(async move { client.exercise_options(&aapl()).exercise(0).place().await.map(drop) })
+        }),
+        (
+            "bracket submit_all, a later leg's id in the request range",
+            Sends::Succeed,
+            true,
+            |client| {
+                Box::pin(async move {
+                    client.id_manager().raise_order_id(OrderId::from(REQUEST_ID_FLOOR - 1));
+                    client
+                        .order(&aapl())
+                        .buy(1)
+                        .bracket()
+                        .entry_limit(1.0)
+                        .take_profit(2.0)
+                        .stop_loss(0.5)
+                        .submit_all()
+                        .await
+                        .map(drop)
+                })
+            },
+        ),
+        ("submit_order, write fails", Sends::Fail, false, |client| {
+            Box::pin(async move { client.submit_order(41, &aapl(), &limit()).await })
+        }),
+        ("global_cancel, write fails", Sends::Fail, false, |client| {
+            Box::pin(async move { client.global_cancel().await })
+        }),
+        ("submit_oca_orders, write fails", Sends::Fail, false, |client| {
+            Box::pin(async move {
+                let orders = vec![(aapl(), limit()), (Contract::stock("MSFT").build(), limit())];
+                client.submit_oca_orders("G", OcaType::CancelWithBlock, orders).await.map(drop)
+            })
+        }),
+        ("submit_order, refused while reconnecting", Sends::Refuse, true, |client| {
+            Box::pin(async move { client.submit_order(41, &aapl(), &limit()).await })
+        }),
+        (
+            "submit_oca_orders, first send refused while reconnecting",
+            Sends::Refuse,
+            true,
+            |client| {
+                Box::pin(async move {
+                    let orders = vec![(aapl(), limit()), (Contract::stock("MSFT").build(), limit())];
+                    client.submit_oca_orders("G", OcaType::CancelWithBlock, orders).await.map(drop)
+                })
+            },
+        ),
+    ];
+
+    for (name, sends, unsent, call) in cases {
+        let stub = MessageBusStub::default();
+        let message_bus = Arc::new(match sends {
+            Sends::Succeed => stub,
+            Sends::Fail => stub.with_failing_sends(),
+            Sends::Refuse => stub.with_refused_sends(),
+        });
+        let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+
+        let err = call(&client).await.expect_err(name);
+
+        let written = request_message_count(&message_bus);
+        assert_eq!(err.is_unsent(), unsent, "{name}: {err:?}");
+        assert!(!err.is_unsent() || written == 0, "{name}: unsent, yet {written} requests written");
+        assert_eq!(written, usize::from(matches!(sends, Sends::Fail)), "{name}: requests written");
+    }
+}
+
+// TWS sends no end marker for a what-if order. At the deadline a warning-only frame is the
+// answer; a frame with a suggested size and no 201 after it times out.
+#[tokio::test]
+async fn analyze_order_at_the_deadline_returns_the_warning_or_times_out() {
+    let warning_only = proto_response(
+        IncomingMessages::OpenOrder,
+        open_order()
+            .order_id(9090)
+            .status(OrderStatusKind::PreSubmitted)
+            .commission_and_fees(0.0)
+            .warning_text("If your order is not immediately executable")
+            .encode_proto(),
+    );
+    let over_margin = proto_response(
+        IncomingMessages::OpenOrder,
+        open_order()
+            .order_id(9090)
+            .status(OrderStatusKind::PreSubmitted)
+            .initial_margin_before(257664.09)
+            .suggested_size("4000")
+            .encode_proto(),
+    );
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::limit_order(Action::Buy, 10.0, 100.0);
+
+    // `Some(warning)`: answered with the warning-only frame; `None`: `Error::Timeout`.
+    let cases = [
+        ("warning only", warning_only, Some("If your order is not immediately executable")),
+        ("over margin without 201", over_margin, None),
+    ];
+    for (name, frame, expected) in cases {
+        let bus = Arc::new(MessageBusStub::with_ordered_responses(vec![frame]).keeping_channels_open());
+        let client = Client::stubbed(bus, server_versions::SIZE_RULES).with_one_shot_timeout(Duration::from_millis(50));
+
+        let result = client.analyze_order(9090, &contract, &order).await;
+
+        match expected {
+            Some(warning) => assert_eq!(result.unwrap().warning_text, warning, "{name}"),
+            None => assert!(matches!(result, Err(Error::Timeout)), "{name}: {result:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn analyze_order_accepts_an_unrepresentable_timeout() {
+    let (client, _bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
+        IncomingMessages::OpenOrder,
+        open_order()
+            .order_id(9090)
+            .status(OrderStatusKind::PreSubmitted)
+            .initial_margin_before(1234.5)
+            .encode_proto(),
+    )]);
+    let client = client.with_one_shot_timeout(Duration::MAX);
+    let contract = Contract::stock("AAPL").build();
+    let order = order_builder::limit_order(Action::Buy, 10.0, 100.0);
+
+    let state = client.analyze_order(9090, &contract, &order).await.unwrap();
+
+    assert_eq!(state.initial_margin_before, Some(1234.5));
+}

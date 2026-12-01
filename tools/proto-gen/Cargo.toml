@@ -1,0 +1,9 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "proto-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+prost-build = "0.14"

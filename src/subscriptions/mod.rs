@@ -1,0 +1,64 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! Subscription types for sync/async streaming data.
+//!
+//! ## Canonical paths
+//!
+//! - **Async `Subscription` / extensions** — `ibapi::Subscription`,
+//!   `ibapi::subscriptions::SubscriptionItemStreamExt`. The crate-root and
+//!   `subscriptions::*` re-exports resolve to the async implementation
+//!   whenever the `async` feature is on (which is the default).
+//! - **Blocking (sync) `Subscription` / iterators** — `ibapi::client::blocking::Subscription`
+//!   (and `SubscriptionIter`, `SubscriptionOwnedIter`, etc.). The labelled
+//!   `blocking` submodule is the canonical sync-explicit path. When only
+//!   `sync` is enabled, `ibapi::Subscription` also resolves to the blocking
+//!   form.
+//!
+//! The `subscriptions::sync` and `subscriptions::r#async` submodules where
+//! the impls live are crate-private.
+
+use log::{debug, warn};
+
+use crate::errors::Error;
+
+/// Report a cancel that never reached TWS.
+///
+/// A send is refused while the session is down, and a session that is down or
+/// gone takes its subscriptions with it - there is nothing left to cancel, so
+/// this is not worth a warning. The local registration is cleared either way.
+pub(crate) fn log_cancel_error(what: &str, error: &Error) {
+    match error {
+        e if e.is_session_interrupted() || matches!(e, Error::Shutdown) => debug!("{what} cancel not sent, session is down: {error}"),
+        _ => warn!("error cancelling {what}: {error}"),
+    }
+}
+
+pub(crate) mod common;
+pub use crate::transport::MAX_BUFFER_LIMIT;
+pub use common::{CollectError, Drained, Gap, SubscriptionItem};
+pub(crate) use common::{DecoderContext, StreamDecoder};
+
+#[cfg(feature = "sync")]
+pub(crate) mod sync;
+
+#[cfg(feature = "async")]
+pub(crate) mod r#async;
+
+pub(crate) mod notice_stream;
+
+mod farm_recovery;
+mod resubscribe;
+#[cfg(feature = "async")]
+pub(crate) use resubscribe::resubscribing;
+pub use resubscribe::Resubscribable;
+#[cfg(feature = "sync")]
+pub use resubscribe::Resubscribing;
+
+// Re-export the appropriate subscription types based on feature
+#[cfg(feature = "sync")]
+pub use sync::{FilterData, SubscriptionItemIterExt, SubscriptionIter, SubscriptionOwnedIter, SubscriptionTimeoutIter, SubscriptionTryIter};
+
+#[cfg(all(feature = "sync", not(feature = "async")))]
+pub use sync::Subscription;
+
+#[cfg(feature = "async")]
+pub use r#async::{FilterDataStream, Subscription, SubscriptionItemStreamExt};

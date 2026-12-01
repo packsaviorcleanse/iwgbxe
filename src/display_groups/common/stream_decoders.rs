@@ -1,0 +1,30 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+//! StreamDecoder implementations for display group subscriptions
+
+use crate::common::error_helpers;
+use crate::display_groups::DisplayGroupUpdate;
+use crate::messages::{IncomingMessages, ResponseMessage};
+use crate::subscriptions::{DecoderContext, StreamDecoder};
+use crate::Error;
+
+use super::{decoders, encoders};
+
+impl StreamDecoder<DisplayGroupUpdate> for DisplayGroupUpdate {
+    const RESPONSE_MESSAGE_IDS: &'static [IncomingMessages] = &[IncomingMessages::DisplayGroupUpdated];
+
+    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<Self, Error> {
+        match message.message_type() {
+            IncomingMessages::DisplayGroupUpdated => decoders::decode_display_group_updated(message),
+            _ => Err(Error::unexpected_response(message)),
+        }
+    }
+
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        let request_id = error_helpers::require_request_id_for(request_id, "unsubscribe from group events")?;
+        encoders::encode_unsubscribe_from_group_events(request_id).map(Some)
+    }
+}
+
+#[cfg(test)]
+#[path = "stream_decoders_tests.rs"]
+mod tests;

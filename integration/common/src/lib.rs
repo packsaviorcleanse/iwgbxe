@@ -1,0 +1,137 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use time::Weekday;
+use time_tz::{timezones::db::america::NEW_YORK, OffsetDateTimeExt};
+
+pub const GATEWAY: &str = "127.0.0.1:4002";
+
+// Common contract IDs for tests. Verify with `client.contract_details(...).fetch()` if
+// IB ever re-numbers them.
+pub const AAPL_CON_ID: i32 = 265598;
+pub const TSLA_CON_ID: i32 = 76792991;
+pub const SPY_CON_ID: i32 = 756733;
+
+/// A time-condition threshold: today's UTC date at `hour:minute` UTC (`19:30` is
+/// 14:30 US/Eastern in winter). The builder sends it as `YYYYMMDD HH:MM:SS UTC`.
+pub fn condition_time_today(hour: u8, minute: u8) -> time::OffsetDateTime {
+    let time = time::Time::from_hms(hour, minute, 0).expect("valid hour and minute");
+    time::OffsetDateTime::now_utc().replace_time(time)
+}
+
+/// Today's date as `YYYYMMDD` in UTC. Suitable for IBKR algo `activeTimeStart`/
+/// `activeTimeEnd` fields where TWS rejects literals more than ~5 days from
+/// "now" — a UTC date drifts by at most one day from US/Eastern, which is
+/// inside that window.
+pub fn yyyymmdd_today() -> String {
+    yyyymmdd_from_now(0)
+}
+
+/// The UTC date `days` from now as `YYYYMMDD`, the form TWS uses for option expirations.
+pub fn yyyymmdd_from_now(days: i64) -> String {
+    let date = time::OffsetDateTime::now_utc() + time::Duration::days(days);
+    format!("{:04}{:02}{:02}", date.year(), date.month() as u8, date.day())
+}
+
+/// The contract month `months` ahead of the current UTC month, as `YYYYMM`:
+/// an option expiry that stays in the future however long the test lives.
+pub fn yyyymm_months_from_now(months: i32) -> String {
+    let today = time::OffsetDateTime::now_utc();
+    let index = today.year() * 12 + (today.month() as i32 - 1) + months;
+    format!("{:04}{:02}", index / 12, index % 12 + 1)
+}
+
+/// Panics if US equity markets are closed (outside Mon-Fri 9:30-16:00 Eastern).
+/// Does not account for holidays.
+pub fn require_market_open() {
+    let now = time::OffsetDateTime::now_utc().to_timezone(NEW_YORK);
+    let day = now.weekday();
+    let open = time::Time::from_hms(9, 30, 0).unwrap();
+    let close = time::Time::from_hms(16, 0, 0).unwrap();
+    let is_open = day != Weekday::Saturday && day != Weekday::Sunday && now.time() >= open && now.time() < close;
+    assert!(is_open, "US equity market is closed");
+}
+
+/// Panics if CME Globex equity index futures (ES) are outside their trading
+/// session: Sunday 18:00 through Friday 17:00 Eastern, with a daily
+/// maintenance halt 17:00-18:00. Does not account for holidays.
+pub fn require_globex_open() {
+    let now = time::OffsetDateTime::now_utc().to_timezone(NEW_YORK);
+    let day = now.weekday();
+    let halt_start = time::Time::from_hms(17, 0, 0).unwrap();
+    let halt_end = time::Time::from_hms(18, 0, 0).unwrap();
+    let in_daily_halt = now.time() >= halt_start && now.time() < halt_end;
+    let is_open = match day {
+        Weekday::Saturday => false,
+        Weekday::Sunday => now.time() >= halt_end,
+        Weekday::Friday => now.time() < halt_start,
+        _ => !in_daily_halt,
+    };
+    assert!(is_open, "CME Globex is closed");
+}
+
+// === Client ID Pool ===
+
+static POOL: Mutex<Option<BTreeSet<i32>>> = Mutex::new(None);
+
+const ID_RANGE: std::ops::Range<i32> = 200..400;
+
+/// RAII guard for a unique client ID. Returns the ID to the pool on drop.
+pub struct ClientId(i32);
+
+impl ClientId {
+    /// Acquire the lowest available client ID from the pool.
+    ///
+    /// # Panics
+    /// Panics if all IDs in the pool are currently in use.
+    pub fn get() -> Self {
+        let mut pool = POOL.lock().unwrap();
+        let set = pool.get_or_insert_with(|| ID_RANGE.collect());
+        let id = *set.iter().next().expect("client ID pool exhausted");
+        set.remove(&id);
+        ClientId(id)
+    }
+
+    pub fn id(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for ClientId {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = POOL.lock() {
+            if let Some(set) = pool.as_mut() {
+                set.insert(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assigns_unique_ids() {
+        let a = ClientId::get();
+        let b = ClientId::get();
+        assert_ne!(a.id(), b.id());
+    }
+
+    #[test]
+    fn returns_id_on_drop() {
+        let id = {
+            let c = ClientId::get();
+            c.id()
+        };
+        let d = ClientId::get();
+        assert!(d.id() <= id);
+    }
+
+    #[test]
+    fn ids_in_expected_range() {
+        let c = ClientId::get();
+        assert!(ID_RANGE.contains(&c.id()));
+    }
+}

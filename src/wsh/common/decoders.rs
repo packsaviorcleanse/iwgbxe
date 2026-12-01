@@ -1,0 +1,27 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! Decoders for Wall Street Horizon messages. Proto-only; text framing
+//! surfaces as `Error::UnexpectedWireFormat` via `proto()`.
+
+use crate::messages::ResponseMessage;
+use crate::wsh::{WshEventData, WshMetadata};
+use crate::Error;
+
+pub(crate) fn decode_wsh_event_data(message: &ResponseMessage) -> Result<WshEventData, Error> {
+    decode_wsh_event_data_proto(message.proto()?)
+}
+
+pub(crate) fn decode_wsh_metadata_proto(p: crate::proto::WshMetaData) -> Result<WshMetadata, Error> {
+    Ok(WshMetadata {
+        data_json: p.data_json.unwrap_or_default(),
+    })
+}
+
+pub(crate) fn decode_wsh_event_data_proto(p: crate::proto::WshEventData) -> Result<WshEventData, Error> {
+    Ok(WshEventData {
+        data_json: p.data_json.unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+#[path = "decoders_tests.rs"]
+mod tests;

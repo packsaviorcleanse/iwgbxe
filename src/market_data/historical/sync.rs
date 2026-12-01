@@ -1,0 +1,476 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+use std::ops::ControlFlow;
+
+use time::OffsetDateTime;
+
+use crate::client::blocking::ClientRequestBuilders;
+use crate::client::ids::RequestId;
+use crate::common::request_helpers::{self, empty_on_end_of_stream, OneShotKind};
+use crate::common::retry::blocking::retry_on_connection_reset;
+use crate::contracts::Contract;
+use crate::subscriptions::sync::Subscription;
+use crate::{client::sync::Client, Error};
+
+use super::common::bar_pages::{self, BarPages};
+use super::common::tick_pages::{PagedTick, TickPages, MAX_TICKS_PER_REQUEST};
+use super::common::{self, encoders};
+use super::{
+    BarRequest, BarSize, Duration, HeadTimestampRequest, HistogramEntry, HistogramRequest, HistoricalData, HistoricalDataFrame, OnSent, PagingStop,
+    Schedule, ScheduleRequest, TickDecoder, TickFrame, TicksBetween, TicksBetweenError, WhatToShow,
+};
+use crate::market_data::TradingHours;
+
+impl Client {
+    /// Returns the timestamp of earliest available historical data for a contract and data type.
+    ///
+    /// # Arguments
+    /// * `contract` - [Contract] to retrieve the head timestamp for.
+    /// * `what_to_show` - requested bar type: [WhatToShow].
+    /// * `trading_hours` - Use [TradingHours::Regular] for data generated only during regular trading hours, or [TradingHours::Extended] to include data from outside regular trading hours.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::historical::{self, WhatToShow};
+    /// use ibapi::market_data::TradingHours;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    ///
+    /// let contract = Contract::stock("MSFT").build();
+    /// let what_to_show = WhatToShow::Trades;
+    /// let trading_hours = TradingHours::Regular;
+    ///
+    /// let result = client.head_timestamp(&contract, what_to_show, trading_hours).expect("head timestamp failed");
+    ///
+    /// println!("head_timestamp: {result:?}");
+    /// ```
+    pub fn head_timestamp(&self, contract: &Contract, what_to_show: WhatToShow, trading_hours: TradingHours) -> Result<OffsetDateTime, Error> {
+        request_helpers::blocking::one_shot_cancelling::<HeadTimestampRequest>(self, |request_id| {
+            encoders::encode_request_head_timestamp(request_id, contract, what_to_show, trading_hours.use_rth())
+        })
+    }
+
+    /// Build a request for historical bar data.
+    ///
+    /// Required: a date spec via either [`HistoricalDataBuilder::duration`](super::HistoricalDataBuilder::duration)
+    /// (with optional [`HistoricalDataBuilder::ending`](super::HistoricalDataBuilder::ending)) or
+    /// [`HistoricalDataBuilder::between`](super::HistoricalDataBuilder::between). Terminals:
+    /// [`HistoricalDataBuilder::fetch`](super::HistoricalDataBuilder::fetch) for a one-shot
+    /// [`HistoricalData`] result; [`HistoricalDataBuilder::subscribe`](super::HistoricalDataBuilder::subscribe)
+    /// and [`HistoricalDataBuilder::subscribe_with_updates`](super::HistoricalDataBuilder::subscribe_with_updates)
+    /// for a `Subscription<HistoricalDataFrame>` that yields frames as they arrive.
+    ///
+    /// # Arguments
+    /// * `contract` - Contract object that is subject of query
+    /// * `bar_size` - Bar size (resolution)
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::historical::{BarSize, ToDuration, WhatToShow};
+    /// use time::macros::datetime;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    ///
+    /// // IBKR-native: amount of data ending at a specific time (or now if `.ending` is unset)
+    /// let bars = client
+    ///     .historical_data(&contract, BarSize::Hour)
+    ///     .what_to_show(WhatToShow::Trades)
+    ///     .duration(7.days())
+    ///     .fetch()
+    ///     .expect("historical data request failed");
+    ///
+    /// // Convenience: explicit date range; bars outside it are dropped
+    /// let bars = client
+    ///     .historical_data(&contract, BarSize::Hour)
+    ///     .between(datetime!(2023-04-08 0:00 UTC), datetime!(2023-04-15 0:00 UTC))
+    ///     .fetch()
+    ///     .expect("historical data request failed");
+    /// # let _ = bars;
+    /// ```
+    pub fn historical_data<'a>(&'a self, contract: &'a Contract, bar_size: BarSize) -> super::HistoricalDataBuilder<'a, Self> {
+        super::HistoricalDataBuilder::new(self, contract, bar_size, self.mint_request_id())
+    }
+
+    /// Build a request for [`Schedule`] data over the given duration.
+    ///
+    /// Defaults to regular trading hours, anchored at the current time. Use
+    /// [`HistoricalScheduleBuilder::trading_hours`](super::HistoricalScheduleBuilder::trading_hours)
+    /// to include extended-hours sessions, and
+    /// [`HistoricalScheduleBuilder::ending`](super::HistoricalScheduleBuilder::ending)
+    /// to anchor at a specific end date.
+    ///
+    /// # Arguments
+    /// * `contract` - [Contract] to retrieve [Schedule] for.
+    /// * `duration` - [Duration] of the interval to retrieve.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use time::macros::datetime;
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::historical::ToDuration;
+    /// use ibapi::market_data::TradingHours;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("GM").build();
+    ///
+    /// // Anchored to a specific end date:
+    /// let schedule = client
+    ///     .historical_schedule(&contract, 30.days())
+    ///     .ending(datetime!(2023-04-15 0:00 UTC))
+    ///     .fetch()
+    ///     .expect("historical schedule request failed");
+    ///
+    /// // Extended-hours sessions, ending now:
+    /// let schedule = client
+    ///     .historical_schedule(&contract, 30.days())
+    ///     .trading_hours(TradingHours::Extended)
+    ///     .fetch()
+    ///     .expect("historical schedule request failed");
+    ///
+    /// for session in &schedule.sessions {
+    ///     println!("{session:?}");
+    /// }
+    /// ```
+    pub fn historical_schedule<'a>(&'a self, contract: &'a Contract, duration: Duration) -> super::HistoricalScheduleBuilder<'a, Self> {
+        super::HistoricalScheduleBuilder::new(self, contract, duration)
+    }
+
+    /// Build a request for historical time & sales data (tick-by-tick).
+    ///
+    /// The terminal method selects the tick type:
+    /// [`HistoricalTicksBuilder::last`](super::HistoricalTicksBuilder::last) /
+    /// `.mid_point()` / `.bid_ask(IgnoreSize)`. Use
+    /// [`HistoricalTicksBuilder::starting`](super::HistoricalTicksBuilder::starting) /
+    /// `.ending()` to anchor the query: TWS takes exactly one, and the terminals
+    /// exist only once it is set. The terminal sends the request and returns the
+    /// complete reply as a `Vec`; `.count(n)` sets how many ticks it asks for
+    /// (default 1000, the most TWS serves). To fetch every tick in a range, use
+    /// `.between(start, end)` or `.latest(limit, end)`, which page.
+    ///
+    /// # Arguments
+    /// * `contract` - [Contract] object that is subject of query
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::IgnoreSize;
+    /// use ibapi::market_data::TradingHours;
+    /// use time::macros::datetime;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("TSLA").build();
+    ///
+    /// // Trade ticks anchored at a start date:
+    /// let trades = client
+    ///     .historical_ticks(&contract)
+    ///     .starting(datetime!(2023-04-15 0:00 UTC))
+    ///     .trading_hours(TradingHours::Regular)
+    ///     .count(100)
+    ///     .last()
+    ///     .expect("historical ticks request failed");
+    ///
+    /// // Bid/ask ticks anchored at an end date, skipping size-only updates:
+    /// let quotes = client
+    ///     .historical_ticks(&contract)
+    ///     .ending(datetime!(2023-04-15 0:00 UTC))
+    ///     .count(100)
+    ///     .bid_ask(IgnoreSize::Yes)
+    ///     .expect("historical ticks request failed");
+    ///
+    /// for tick in trades {
+    ///     println!("{tick:?}");
+    /// }
+    /// # let _ = quotes;
+    /// ```
+    pub fn historical_ticks<'a>(&'a self, contract: &'a Contract) -> super::HistoricalTicksBuilder<'a, Self> {
+        super::HistoricalTicksBuilder::new(self, contract)
+    }
+
+    /// Requests a histogram of the contract's traded volume by price over a period.
+    ///
+    /// # Arguments
+    /// * `contract`      - [Contract] to retrieve [Histogram Entries](HistogramEntry) for.
+    /// * `period`        - How far back the histogram reaches, ending now: any [`Duration`],
+    ///   such as `3.days()`, `2.weeks()` or `Duration::MONTH`. TWS answered seconds through
+    ///   years (live: 2026-12-02, paper, after hours: "1 year" took 95 s, "2 years" 166 s). A
+    ///   count of seconds is not the same span as the matching days or weeks (`docs/wire-facts/market-data.md#histogram-periods-spell-the-unit-out`).
+    /// * `trading_hours` - Regular trading hours only, or include extended hours.
+    ///
+    /// # Errors
+    /// - [`Error::Validation`], with nothing sent, for a `period` whose count is zero or
+    ///   negative: TWS rejects it with 321.
+    /// - [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::market_data::historical::ToDuration;
+    /// use ibapi::market_data::TradingHours;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    ///
+    /// let contract = Contract::stock("GM").build();
+    ///
+    /// let histogram = client
+    ///     .histogram_data(&contract, 3.days(), TradingHours::Regular)
+    ///     .expect("histogram request failed");
+    ///
+    /// for item in &histogram {
+    ///     println!("{item:?}");
+    /// }
+    /// ```
+    pub fn histogram_data(&self, contract: &Contract, period: Duration, trading_hours: TradingHours) -> Result<Vec<HistogramEntry>, Error> {
+        let period = period.check()?;
+        request_helpers::blocking::one_shot_cancelling::<HistogramRequest>(self, |request_id| {
+            encoders::encode_request_histogram_data(request_id, contract, period, trading_hours.use_rth())
+        })
+        .or_else(empty_on_end_of_stream)
+    }
+}
+
+pub(crate) fn historical_data(
+    client: &Client,
+    request: BarRequest,
+    request_id: RequestId,
+    on_sent: &mut OnSent<'_>,
+) -> Result<HistoricalData, Error> {
+    common::validate_historical_data(request.end_date, request.what_to_show)?;
+    // Before the deadline, so a wait for the pacer is not timed. A resend is counted without
+    // waiting: it is a new request to IB, but the deadline is already running.
+    pace(client, request.bar_size);
+    // One deadline for both reads and every resend.
+    let deadline = request_helpers::blocking::one_shot_deadline(client, OneShotKind::Download);
+    let mut first_id = Some(request_id);
+
+    retry_on_connection_reset(client, deadline, || {
+        request_helpers::blocking::check_deadline(deadline)?;
+        // The first attempt uses the builder's id; a resend takes a new one.
+        let builder = match first_id.take() {
+            Some(id) => client.request_with_id(id),
+            None => {
+                count_resend(client, request.bar_size);
+                client.request()
+            }
+        };
+        let id = builder.request_id();
+        let message = request.encode(id, false)?;
+
+        // The window frame is a second read, which is why this is not a
+        // one-shot and cannot use the helpers in `common::request_helpers`.
+        // Dropping the subscription before it, on any error below, sends
+        // TWS's cancel; after it, nothing is sent.
+        let subscription = builder.send::<HistoricalDataFrame>(message)?;
+        on_sent(id);
+
+        let bars = request_helpers::blocking::next_frame(&subscription, deadline)?.into_bars()?;
+        // Only the window frame proves the download is complete, so a close
+        // before it is an error.
+        let (start, end) = request_helpers::blocking::next_frame(&subscription, deadline)?.into_window()?;
+
+        Ok(HistoricalData { start, end, bars })
+    })
+}
+
+// Pages `historical_data` backward over a range one request cannot serve; see `BarPages` for the
+// rules. Each page is one `historical_data` call, so it takes its own one-shot deadline and is
+// resent after a connection reset. The first page goes out under `request_id`, the builder's;
+// later pages mint their own.
+pub(crate) fn historical_data_between(
+    client: &Client,
+    request: BarRequest<'_>,
+    request_id: RequestId,
+    mut pages: BarPages,
+    on_sent: &mut OnSent<'_>,
+) -> Result<HistoricalData, Error> {
+    let mut first_id = Some(request_id);
+    let mut last_sent: Option<std::time::Instant> = None;
+    while let Some((end_date, duration)) = pages.next_request() {
+        if let Some(sent) = last_sent {
+            std::thread::sleep(bar_pages::request_wait(sent.elapsed()));
+        }
+        last_sent = Some(std::time::Instant::now());
+        let request_id = first_id.take().unwrap_or_else(|| client.mint_request_id());
+        let page = BarRequest {
+            end_date: Some(end_date),
+            duration,
+            ..request
+        };
+        pages = pages.with_response(historical_data(client, page, request_id, &mut *on_sent))?;
+    }
+    pages.finish()
+}
+
+/// Waits for a slot when the client's pacer counts this bar size.
+fn pace(client: &Client, bar_size: BarSize) {
+    if let Some(pacer) = client.historical_pacer().filter(|_| bar_size.is_paced()) {
+        pacer.acquire_blocking();
+    }
+}
+
+/// Records a resend without waiting for a slot when the pacer counts this bar size.
+fn count_resend(client: &Client, bar_size: BarSize) {
+    if let Some(pacer) = client.historical_pacer().filter(|_| bar_size.is_paced()) {
+        pacer.record(std::time::Instant::now());
+    }
+}
+
+/// `request.end_date` is `None`: IBKR requires it with `keep_up_to_date`.
+/// The context flag keeps the mid-stream `End` from skipping drop's cancel.
+pub(crate) fn historical_data_updates(
+    client: &Client,
+    request: BarRequest<'_, impl FnOnce() -> Duration>,
+    request_id: RequestId,
+    buffer_limit: Option<usize>,
+    on_sent: &mut OnSent<'_>,
+) -> Result<Subscription<HistoricalDataFrame>, Error> {
+    common::validate_historical_data_updates(request.end_date, request.what_to_show)?;
+    pace(client, request.bar_size);
+    let message = request.resolve_duration().encode(request_id.raw(), true)?;
+    let context = client.decoder_context().with_keep_up_to_date(true);
+    let subscription = client
+        .request_with_id(request_id)
+        .send_capped_with_context(message, buffer_limit, context)?;
+    on_sent(request_id.raw());
+    Ok(subscription)
+}
+
+/// Sent once, never resent: the caller owns the request. Reached through
+/// [`HistoricalDataBuilder::subscribe`](super::HistoricalDataBuilder::subscribe).
+pub(crate) fn historical_data_subscription(
+    client: &Client,
+    request: BarRequest,
+    request_id: RequestId,
+    buffer_limit: Option<usize>,
+    on_sent: &mut OnSent<'_>,
+) -> Result<Subscription<HistoricalDataFrame>, Error> {
+    common::validate_historical_data(request.end_date, request.what_to_show)?;
+    pace(client, request.bar_size);
+    let message = request.encode(request_id.raw(), false)?;
+    let subscription = client.request_with_id(request_id).send_capped(message, buffer_limit)?;
+    on_sent(request_id.raw());
+    Ok(subscription)
+}
+
+// pub(crate) internal plumbing called from `HistoricalTicksBuilder`; the
+// public API is already a builder, so flat args here are the deliberate
+// seam between the typed builder and the wire encoder. Internal, so the param
+// budget doesn't apply.
+pub(crate) fn historical_ticks<T: TickDecoder<T>>(
+    client: &Client,
+    contract: &Contract,
+    start: Option<OffsetDateTime>,
+    end: Option<OffsetDateTime>,
+    number_of_ticks: i32,
+    trading_hours: TradingHours,
+    ignore_size: bool,
+) -> Result<Vec<T>, Error> {
+    let deadline = request_helpers::blocking::one_shot_deadline(client, OneShotKind::Download);
+
+    retry_on_connection_reset(client, deadline, || {
+        request_helpers::blocking::check_deadline(deadline)?;
+        let builder = client.request();
+        let request = encoders::encode_request_historical_ticks(
+            builder.request_id(),
+            contract,
+            start,
+            end,
+            number_of_ticks,
+            T::WHAT_TO_SHOW,
+            trading_hours.use_rth(),
+            ignore_size,
+        )?;
+
+        // Dropping the subscription before the `done` frame, on any error
+        // below, sends TWS's cancel; after it, nothing is sent.
+        let subscription = builder.send::<TickFrame<T>>(request)?;
+
+        let mut ticks = Vec::new();
+        loop {
+            let (batch, done) = request_helpers::blocking::next_frame(&subscription, deadline)?.into_ticks()?;
+            ticks.extend(batch);
+            if done {
+                return Ok(ticks);
+            }
+        }
+    })
+}
+
+// Pages `historical_ticks` backward from `end`, back to `start` or until `limit` ticks; see
+// `TickPages` for the rules. Each page is one `historical_ticks` call, so it takes its own
+// one-shot bound deadline and is resent after a connection reset. Same builder-to-encoder
+// seam as `historical_ticks`.
+pub(crate) fn historical_ticks_between<T: TickDecoder<T> + PagedTick>(
+    client: &Client,
+    contract: &Contract,
+    start: Option<OffsetDateTime>,
+    end: OffsetDateTime,
+    limit: Option<usize>,
+    trading_hours: TradingHours,
+    ignore_size: bool,
+) -> Result<TicksBetween<T>, TicksBetweenError<T>> {
+    let mut pages = TickPages::new(start, end, limit)?;
+
+    loop {
+        if pages.limit_reached() {
+            return Ok(pages.finish(PagingStop::LimitReached));
+        }
+
+        let page = historical_ticks::<T>(
+            client,
+            contract,
+            None,
+            Some(pages.request_end()),
+            MAX_TICKS_PER_REQUEST,
+            trading_hours,
+            ignore_size,
+        );
+        match page {
+            Ok(page) => {
+                if let ControlFlow::Break(stop) = pages.push(page) {
+                    return Ok(pages.finish(stop));
+                }
+            }
+            Err(error) => return Err(pages.fail(error)),
+        }
+    }
+}
+
+pub(crate) fn historical_schedule(
+    client: &Client,
+    contract: &Contract,
+    end_date: Option<OffsetDateTime>,
+    duration: Duration,
+    trading_hours: TradingHours,
+) -> Result<Schedule, Error> {
+    request_helpers::blocking::one_shot_cancelling::<ScheduleRequest>(client, |request_id| {
+        encoders::encode_request_historical_data(
+            request_id,
+            contract,
+            end_date,
+            duration,
+            BarSize::Day,
+            WhatToShow::Schedule,
+            trading_hours.use_rth(),
+            false,
+        )
+    })
+}
+
+#[cfg(test)]
+#[path = "sync_tests.rs"]
+mod tests;

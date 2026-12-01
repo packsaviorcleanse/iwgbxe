@@ -1,0 +1,80 @@
+#![allow(clippy::uninlined_format_args)]
+// free signals: https://194-242-56-10.sslip.io/m/gh
+use futures::StreamExt;
+use ibapi::contracts::TagValue;
+use ibapi::scanner::ScannerSubscription;
+use ibapi::subscriptions::SubscriptionItemStreamExt;
+use ibapi::Client;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::init();
+
+    // Connect to IB Gateway or TWS
+    let client = Client::connect("127.0.0.1:4002", 100).await?;
+
+    println!("=== Complex Scanner Subscription ===");
+
+    // Create scanner subscription for high option volume stocks
+    let subscription = ScannerSubscription {
+        number_of_rows: Some(25),
+        location_code: Some("STK.US".to_string()),
+        above_price: Some(10.0),
+        below_price: Some(500.0),
+        above_volume: Some(500000),
+        average_option_volume_above: Some(10000),
+        market_cap_above: Some(1_000_000_000.0),     // $1B market cap
+        stock_type_filter: Some("CORP".to_string()), // Corporations only
+        // Further filters as tag-value pairs
+        filter_options: vec![TagValue {
+            tag: "changePercAbove".to_string(),
+            value: "2".to_string(), // At least 2% change
+        }],
+        ..ScannerSubscription::new("STK", "OPT_VOLUME_MOST_ACTIVE")
+    };
+
+    println!("Scanning for stocks with high option volume...");
+    println!("Criteria:");
+    println!("  - US stocks");
+    println!("  - Price between $10 and $500");
+    println!("  - Stock volume above 500,000");
+    println!("  - Option volume above 10,000");
+    println!("  - Market cap above $1B");
+    println!("  - Corporations only");
+    println!("  - Top 25 results");
+
+    let scanner_results = client.scanner_subscription(&subscription).await?;
+
+    println!("\nScanning market... (Press Ctrl+C to stop)");
+
+    let mut batch_count = 0;
+    let mut scanner_results = scanner_results.filter_data();
+    while let Some(result) = scanner_results.next().await {
+        match result {
+            Ok(scanner_data_list) => {
+                batch_count += 1;
+                println!("\n=== Scanner Results Batch {} ===", batch_count);
+
+                for data in scanner_data_list {
+                    println!("\nRank #{}", data.rank);
+                    println!("Symbol: {} ({})", data.contract.symbol, data.contract.contract_id);
+                    println!("Exchange: {}", data.contract.exchange);
+                    // A scanner row carries no long name, industry or other details;
+                    // request them with `client.contract_details(&data.contract)`.
+                    if let Some(market_name) = &data.market_name {
+                        println!("Market Name: {}", market_name);
+                    }
+                }
+
+                // Scanner typically sends one batch then completes
+                println!("\nScanner batch complete. Waiting for updates...");
+            }
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
